@@ -20,10 +20,9 @@ from urllib.parse import urlparse
 from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
-from markitdown import MarkItDown
 from pydantic import BaseModel
 
-from .cleanup import clean_markdown
+from .conv import build_markitdown, clean_markdown
 
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "25"))
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
@@ -41,8 +40,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# One shared converter; plugins disabled (they could run arbitrary code).
-_md = MarkItDown(enable_plugins=False)
+# One shared converter with our structure-preserving converters; plugins disabled.
+_md = build_markitdown()
 
 
 def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
