@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "MarkItDown - Any file to Markdown",
+  "version": "0.1.0",
+  "description": "Convert web pages and files (PDF, Word, Excel, PowerPoint and more) into clean Markdown to save AI tokens.",
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Convert to Markdown",
+    "default_icon": { "16": "icons/icon16.png", "32": "icons/icon32.png", "48": "icons/icon48.png" }
+  },
+  "icons": { "16": "icons/icon16.png", "32": "icons/icon32.png", "48": "icons/icon48.png", "128": "icons/icon128.png" },
+  "background": { "service_worker": "background.js", "type": "module" },
+  "permissions": ["activeTab", "scripting", "contextMenus", "storage"],
+  "host_permissions": ["<all_urls>"]
+}

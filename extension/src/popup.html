@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>MarkItDown</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header>
+    <div class="brand"><img src="icons/icon32.png" alt="" width="20" height="20" /> MarkItDown</div>
+    <div class="header-actions">
+      <button id="openTab" class="icon" title="Open in a tab">⤢</button>
+      <button id="toggleSettings" class="icon" title="Settings">⚙</button>
+    </div>
+  </header>
+
+  <section id="settings" hidden>
+    <label>Backend URL
+      <input id="backendUrl" type="url" placeholder="https://markitdown-api.onrender.com" spellcheck="false" />
+    </label>
+    <label>API key <span class="hint">(optional)</span>
+      <input id="apiKey" type="password" autocomplete="off" spellcheck="false" />
+    </label>
+    <label>Mode
+      <select id="mode">
+        <option value="auto">Auto: in browser when possible, server for the rest</option>
+        <option value="local">Local only: never upload files</option>
+        <option value="server">Server only: best quality</option>
+      </select>
+    </label>
+    <div class="row">
+      <button id="testServer" class="secondary">Test connection</button>
+      <span id="serverStatus" class="hint"></span>
+    </div>
+  </section>
+
+  <main>
+    <div class="actions">
+      <button id="convertPage" class="primary">Convert this page</button>
+      <button id="convertSelection" class="secondary">Selection</button>
+    </div>
+
+    <label id="dropzone" class="dropzone" for="fileInput">
+      <input id="fileInput" type="file" multiple hidden />
+      <strong>Drop files here</strong> or click to choose
+      <span class="hint">PDF, Word, Excel, CSV, HTML, text and code are converted in the browser. PowerPoint, EPUB, Outlook, ZIP, images and others are converted on the server.</span>
+    </label>
+
+    <div class="options">
+      <label><input type="checkbox" id="stripImages" /> Remove images</label>
+      <label><input type="checkbox" id="stripLinks" /> Remove link URLs</label>
+      <label><input type="checkbox" id="addHeader" /> Title header</label>
+    </div>
+
+    <div id="status" class="status" role="status"></div>
+
+    <section id="results" hidden>
+      <ul id="resultList"></ul>
+      <div class="stats" id="stats"></div>
+      <textarea id="output" readonly spellcheck="false"></textarea>
+      <div class="actions">
+        <button id="copy" class="primary">Copy</button>
+        <button id="download" class="secondary">Download .md</button>
+        <button id="downloadAll" class="secondary" hidden>Download all</button>
+        <button id="clear" class="secondary">Clear</button>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

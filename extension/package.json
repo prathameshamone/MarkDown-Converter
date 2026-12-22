@@ -1,0 +1,22 @@
+{
+  "name": "markitdown-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "watch": "node build.mjs --watch"
+  },
+  "dependencies": {
+    "@mozilla/readability": "^0.6.0",
+    "js-tiktoken": "^1.0.21",
+    "mammoth": "^1.13.1",
+    "pdfjs-dist": "^6.5.438",
+    "turndown": "^7.2.5",
+    "turndown-plugin-gfm": "^1.0.2",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

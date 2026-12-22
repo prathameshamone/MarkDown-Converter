@@ -1,0 +1,6 @@
+# Extras chosen to fit Render's 512 MB free instance.
+# Add "audio-transcription" if you upgrade to a bigger instance.
+markitdown[pdf,docx,pptx,xlsx,xls,outlook,youtube-transcription]>=0.1.2
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9
