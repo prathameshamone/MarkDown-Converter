@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import csv
 import dataclasses
-import datetime as dt
 import io
 import re
+import zipfile
 from typing import Any, BinaryIO
 
 from lxml import etree
@@ -15,6 +15,7 @@ from markitdown.converters import DocxConverter, HtmlConverter, PdfConverter, Pp
 
 from .html_md import patch_markitdown, prune_page
 from .markdown import HSPAN, NUM_TOKEN, cell_text, decode_num_token, escape_heading, escape_inline, placeholder, render_table
+from .numfmt import format_cell
 from .ooxml import apply_tokens, chart_to_markdown, prepare_docx, xlsx_drawings
 from .pdf import pdf_to_markdown
 from .pptx_md import pptx_to_markdown
@@ -42,41 +43,36 @@ class MdxDocxConverter(DocxConverter):
 
 # ------------------------------------------------------------------ spreadsheets
 
-def _format_number(v: float, fmt: str) -> str:
-    """Display text for common Excel number formats (General, 0.00, #,##0, 0%, currency)."""
-    fmt = (fmt or "General").split(";")[0]
-    plain = re.sub(r'"[^"]*"|\\.|\[[^\]]*\]|_.|\*.', "", fmt)
-    m = re.search(r"0\.(0+)", plain)
-    decimals = len(m.group(1)) if m else 0
-    if "%" in plain:
-        return f"{v * 100:.{decimals}f}%"
-    if plain.strip().lower() == "general" or not re.search(r"[0#]", plain):
-        if isinstance(v, float) and v.is_integer():
-            return str(int(v))
-        return repr(v) if isinstance(v, float) else str(v)
-    text = f"{v:,.{decimals}f}" if "," in plain else f"{v:.{decimals}f}"
-    prefix = re.match(r"^[^0#.,]*", plain).group(0).strip()
-    return f"{prefix}{text}" if prefix and not prefix.isalpha() else text
+def _cell_display(cell: Any, epoch1904: bool = False) -> str:
+    """The text Excel shows for a cell, in its number format, with the stored value in brackets
+    when the format hides some of its digits (see numfmt)."""
+    return format_cell(cell.value, cell.number_format, epoch1904)
 
 
-def _cell_display(cell: Any) -> str:
-    v = cell.value
-    if v is None:
-        return ""
-    if isinstance(v, bool):
-        return "TRUE" if v else "FALSE"
-    if isinstance(v, dt.datetime):
-        return v.date().isoformat() if v.time() == dt.time() else v.isoformat(sep=" ")
-    if isinstance(v, (dt.date, dt.time)):
-        return v.isoformat()
-    if isinstance(v, (int, float)):
-        return _format_number(v, cell.number_format)
-    return str(v)
+# a formula cell with no saved result: <f>..</f> (or a shared <f .../>) then nothing or an empty <v>
+_NO_RESULT = re.compile(rb"<(?:\w+:)?f\b[^>]*?(?:/>|>[^<]*</(?:\w+:)?f>)\s*(?:<(?:\w+:)?v\s*/>|<(?:\w+:)?v>\s*</(?:\w+:)?v>)?\s*</(?:\w+:)?c>")
+
+
+def _has_formulas_without_results(data: bytes) -> bool:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            return any(
+                _NO_RESULT.search(z.read(n)) for n in z.namelist() if n.startswith("xl/worksheets/") and n.endswith(".xml")
+            )
+    except (zipfile.BadZipFile, KeyError):
+        return False
+
+
+def _formula_text(value: Any) -> str | None:
+    """The formula as written (=C2+D2), from a cell loaded with data_only=False."""
+    text = getattr(value, "text", value)  # ArrayFormula / DataTableFormula keep it in .text
+    if isinstance(text, str) and text.startswith("="):
+        return text
+    return None
 
 
 def _sheet_markdown(grid: list[list], merges: list[tuple[int, int, int, int]]) -> str:
-    for r0, c0, r1, c1 in merges:  # value sits top-left; vertical merges repeat it
-        origin = grid[r0][c0] if r0 < len(grid) and c0 < len(grid[r0]) else ""
+    for r0, c0, r1, c1 in merges:  # value sits top-left and is written once
         for r in range(r0, r1 + 1):
             while len(grid) <= r:
                 grid.append([])
@@ -84,7 +80,7 @@ def _sheet_markdown(grid: list[list], merges: list[tuple[int, int, int, int]]) -
                 grid[r].append("")
             for c in range(c0, c1 + 1):
                 if (r, c) != (r0, c0):
-                    grid[r][c] = origin if c == c0 else HSPAN
+                    grid[r][c] = HSPAN
     while grid and all(not c or c is HSPAN for c in grid[0]):
         grid.pop(0)
     return render_table(grid)
@@ -96,19 +92,41 @@ class MdxXlsxConverter(DocumentConverter):
 
     def convert(self, file_stream: BinaryIO, stream_info: StreamInfo, **kwargs: Any) -> DocumentConverterResult:
         import openpyxl
+        from openpyxl.utils.datetime import CALENDAR_MAC_1904
 
         data = file_stream.read()
         wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=False)
+        # A formula without a saved result (the file was never recalculated) shows its text, not a
+        # blank cell. data_only hides formulas, so they are loaded a second time, only when needed.
+        formulas = openpyxl.load_workbook(io.BytesIO(data), data_only=False) if _has_formulas_without_results(data) else None
+        epoch1904 = wb.epoch == CALENDAR_MAC_1904
         drawings = xlsx_drawings(data)
         parts = []
         for ws in wb.worksheets:
-            grid = [[cell_text(escape_inline(_cell_display(c))) for c in row] for row in ws.iter_rows()]
+            fws = formulas[ws.title] if formulas is not None and ws.title in formulas.sheetnames else None
+
+            def show(c):
+                # (a saved empty-string result, t="str" with an empty value, stays blank)
+                if c.value is None and fws is not None and getattr(c, "row", None) and c.data_type not in ("s", "str", "inlineStr"):
+                    f = _formula_text(fws.cell(row=c.row, column=c.column).value)
+                    if f:
+                        return f
+                return _cell_display(c, epoch1904)
+
+            grid = [[cell_text(escape_inline(show(c))) for c in row] for row in ws.iter_rows()]
             merges = [(m.min_row - 1, m.min_col - 1, m.max_row - 1, m.max_col - 1) for m in ws.merged_cells.ranges]
             table = _sheet_markdown(grid, merges)
             extras = drawings.get(ws.title, [])
             body = "\n\n".join(x for x in [table or ("" if extras else "*(empty sheet)*"), *extras] if x)
             parts.append(body if len(wb.worksheets) == 1 else f"## {escape_heading(ws.title)}\n\n{body}")
         return DocumentConverterResult(markdown="\n\n".join(parts))
+
+
+def _xls_format(book: Any, cell: Any) -> str:
+    try:
+        return book.format_map[book.xf_list[cell.xf_index].format_key].format_str
+    except (IndexError, KeyError, AttributeError, TypeError):
+        return "General"
 
 
 class MdxXlsConverter(DocumentConverter):
@@ -127,11 +145,8 @@ class MdxXlsConverter(DocumentConverter):
                 for c in range(sh.ncols):
                     cell = sh.cell(r, c)
                     v = cell.value
-                    if cell.ctype == xlrd.XL_CELL_DATE:
-                        v = xlrd.xldate.xldate_as_datetime(v, book.datemode)
-                        v = v.date().isoformat() if v.time() == dt.time() else v.isoformat(sep=" ")
-                    elif cell.ctype == xlrd.XL_CELL_NUMBER:
-                        v = str(int(v)) if float(v).is_integer() else repr(v)
+                    if cell.ctype in (xlrd.XL_CELL_DATE, xlrd.XL_CELL_NUMBER):
+                        v = format_cell(float(v), _xls_format(book, cell), book.datemode == 1)
                     elif cell.ctype == xlrd.XL_CELL_BOOLEAN:
                         v = "TRUE" if v else "FALSE"
                     elif cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK, xlrd.XL_CELL_ERROR):
