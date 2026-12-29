@@ -3,7 +3,7 @@ import mammoth from "mammoth";
 import * as XLSX from "xlsx";
 import { htmlToMarkdown } from "./html.js";
 import { applyTokens, prepareDocx, xlsxDrawings } from "./ooxml.js";
-import { HSPAN, cellText, escapeInline, escapeHeading, renderTable } from "./markdown.js";
+import { HSPAN, NUM_TOKEN, cellText, decodeNumToken, escapeInline, escapeHeading, renderTable } from "./markdown.js";
 
 // ------------------------------------------------------------------ DOCX
 
@@ -19,7 +19,9 @@ export async function docxToMarkdown(buf) {
       convertImage: mammoth.images.imgElement(async () => ({ src: "" })),
     },
   );
-  return { markdown: applyTokens(htmlToMarkdown(html), prepared.tokens) };
+  // a list number outside a list item (rare) still keeps its label as text
+  const markdown = applyTokens(htmlToMarkdown(html), prepared.tokens).replace(NUM_TOKEN, (_, hex) => decodeNumToken(hex) + " ");
+  return { markdown };
 }
 
 // ------------------------------------------------------------------ spreadsheets

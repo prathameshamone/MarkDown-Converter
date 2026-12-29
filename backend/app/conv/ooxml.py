@@ -13,7 +13,7 @@ import zipfile
 from lxml import etree
 
 from .headings import infer_headings
-from .markdown import cell_text, escape_heading, escape_inline, placeholder, render_table
+from .markdown import cell_text, escape_heading, escape_inline, num_token, placeholder, render_table
 
 NS = {
     "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
@@ -116,7 +116,7 @@ def _on_off(el) -> bool | None:
 
 def _read_styles(data: bytes | None):
     styles: dict[str, dict] = {}
-    defaults = {"size": None, "bold": False}
+    defaults = {"size": 10.0, "bold": False}  # OOXML: no w:sz anywhere means 10pt
     default_para = None
     if not data:
         return styles, defaults, default_para
@@ -141,7 +141,8 @@ def _read_styles(data: bytes | None):
             "name": _attr(name_el, "w:val"),
             "basedOn": _attr(based, "w:val") or None,
             "outline": int(_attr(outline, "w:val")) if outline is not None and _attr(outline, "w:val").isdigit() else None,
-            "numbered": ppr is not None and ppr.find(_q("w:numPr")) is not None,
+            "numId": _num_pr(ppr)[0],
+            "ilvl": _num_pr(ppr)[1],
             "size": int(_attr(sz, "w:val")) / 2 if sz is not None and _attr(sz, "w:val").isdigit() else None,
             "bold": _on_off(rpr.find(_q("w:b"))) if rpr is not None else None,
         }
@@ -179,6 +180,20 @@ def _heading_level(chain: list[dict]) -> int:
     return outline + 1 if outline is not None and outline < 9 else 0
 
 
+def _run_text(r) -> str:
+    """Visible text of a run: tabs and line breaks count as spaces ("2<tab>Methods" -> "2 Methods")."""
+    out = []
+    for c in r:
+        tag = c.tag
+        if tag == _q("w:t"):
+            out.append(c.text or "")
+        elif tag in (_q("w:tab"), _q("w:br"), _q("w:cr")):
+            out.append(" ")
+        elif tag == _q("w:noBreakHyphen"):
+            out.append("-")
+    return "".join(out)
+
+
 def prepare_docx(data: bytes) -> tuple[bytes, list[str], dict[str, str]]:
     """Returns (modified docx, extra mammoth style-map lines, {token: markdown})."""
     zin = zipfile.ZipFile(io.BytesIO(data))
@@ -200,18 +215,13 @@ def prepare_docx(data: bytes) -> tuple[bytes, list[str], dict[str, str]]:
 
     body = root.find(_q("w:body"))
     paras = list(body.iter(_q("w:p"))) if body is not None else []
-    styled = has_title = False
+    numberer = _Numberer(_read_numbering(_read(zin, "word/numbering.xml")))
     blocks = []
     for p in paras:
         ppr = p.find(_q("w:pPr"))
         pstyle = ppr.find(_q("w:pStyle")) if ppr is not None else None
         chain = _chain(styles, _attr(pstyle, "w:val") or default_para)
         level = _heading_level(chain)
-        if level:
-            if re.match(r"^title$", chain[0]["name"] or "", re.I):
-                has_title = True
-            else:
-                styled = True
         kind = "p"
         for anc in p.iterancestors():
             if anc is body:
@@ -220,7 +230,9 @@ def prepare_docx(data: bytes) -> tuple[bytes, list[str], dict[str, str]]:
                 kind = "cell"
             elif anc.tag == _q("w:txbxContent"):
                 kind = "other"
-        if kind == "p" and ((ppr is not None and ppr.find(_q("w:numPr")) is not None) or _from_chain(chain, "numbered")):
+        np_ = _numbering_of(ppr, chain)
+        num = numberer(*np_) if np_ else None  # every paragraph advances its list
+        if kind == "p" and num:
             kind = "li"
         if level:
             kind = "heading"
@@ -229,7 +241,7 @@ def prepare_docx(data: bytes) -> tuple[bytes, list[str], dict[str, str]]:
             owner = next((a for a in r.iterancestors() if a.tag == _q("w:p")), None)
             if owner is not p:
                 continue
-            t = "".join(x.text or "" for x in r.iter(_q("w:t")))
+            t = _run_text(r)
             if not t:
                 continue
             text += t
@@ -247,24 +259,53 @@ def prepare_docx(data: bytes) -> tuple[bytes, list[str], dict[str, str]]:
             for v in (_from_chain(rchain, "bold"), _from_chain(chain, "bold"), defaults["bold"]):
                 if b is None:
                     b = v
-            if not b:
+            if not b and re.search(r"[^\W\d_]", t):  # only runs with letters decide boldness
                 all_bold = False
             if size:
                 sizes[size] = sizes.get(size, 0) + len(t)
         size = max(sizes, key=lambda s: sizes[s]) if sizes else None
-        blocks.append({"p": p, "text": text, "size": size, "bold": all_bold and bool(text.strip()), "kind": kind})
+        has_letter = bool(re.search(r"[^\W\d_]", text))
+        label = num["label"] if num else ""
+        blocks.append({
+            "p": p, "text": f"{label} {text}" if label and text.strip() else text, "size": size,
+            "bold": all_bold and has_letter, "kind": kind, "level": level, "num": num,
+        })
 
-    if not styled:
-        levels = infer_headings(blocks)
-        shift = 1 if has_title else 0
-        for b, lvl in zip(blocks, levels):
-            if not lvl:
-                continue
-            level = min(6, lvl + shift)
-            _set_pstyle(b["p"], f"MdxHeading{level}")
-            line = f"p.MdxHeading{level} => h{level}:fresh"
-            if line not in style_map:
-                style_map.append(line)
+    # A numbered paragraph with no item of its own list (same level) right before or after it is
+    # judged like an ordinary paragraph: Word-numbered headings ("1. Aim") look like this.
+    def list_key(b):
+        n_ = b.get("num") if b else None
+        return f"{n_['abs']}|{n_['ilvl']}" if n_ and not n_["bullet"] else None
+
+    filled = [b for b in blocks if b["text"].strip()]
+    for k, b in enumerate(filled):
+        if b["kind"] != "li" or not list_key(b):
+            continue
+        prev = filled[k - 1] if k > 0 else None
+        nxt = filled[k + 1] if k + 1 < len(filled) else None
+        if list_key(prev) != list_key(b) and list_key(nxt) != list_key(b):
+            b["kind"] = "p"
+
+    # Styled headings keep their level and anchor the levels of inferred ones.
+    levels = infer_headings(blocks)
+    for b, level in zip(blocks, levels):
+        if not level or b["kind"] == "heading":
+            continue
+        _set_pstyle(b["p"], f"MdxHeading{level}")
+        ppr = b["p"].find(_q("w:pPr"))
+        np_el = ppr.find(_q("w:numPr")) if ppr is not None else None
+        if np_el is not None:
+            ppr.remove(np_el)  # now a heading, not a list item
+        line = f"p.MdxHeading{level} => h{level}:fresh"
+        if line not in style_map:
+            style_map.append(line)
+
+    # Word's list numbers (mammoth drops them): headings keep theirs as text; list items carry a
+    # token the list-item rule turns into the real marker, so interrupted lists continue.
+    for b, level in zip(blocks, levels):
+        if b["num"] and b["num"]["label"] and b["text"].strip():
+            heading = level or b["kind"] == "heading"
+            _prepend_run(b["p"], f"{b['num']['label']} " if heading else num_token(b["num"]["label"]))
 
     n = 0
     if body is not None:
@@ -298,6 +339,167 @@ def prepare_docx(data: bytes) -> tuple[bytes, list[str], dict[str, str]]:
             payload = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True) if item.filename == "word/document.xml" else zin.read(item.filename)
             zout.writestr(item, payload)
     return out.getvalue(), style_map, tokens
+
+
+# ------------------------------------------------------------------ DOCX list numbering
+# Port of the numbering engine in ooxml.js (readNumbering / makeNumberer / numberingOf).
+
+
+def _num_pr(ppr) -> tuple[str | None, int | None]:
+    np_ = ppr.find(_q("w:numPr")) if ppr is not None else None
+    if np_ is None:
+        return None, None
+    num_id = _attr(np_.find(_q("w:numId")), "w:val") or None
+    il = np_.find(_q("w:ilvl"))
+    return num_id, int(_attr(il, "w:val")) if il is not None and _attr(il, "w:val").isdigit() else None
+
+
+def _parse_lvl(lvl) -> dict:
+    def child(name):
+        return lvl.find(_q(f"w:{name}"))
+
+    def num(name, default):
+        v = _attr(child(name), "w:val")
+        return int(v) if v.lstrip("-").isdigit() else default
+
+    return {
+        "start": num("start", 0),
+        "fmt": _attr(child("numFmt"), "w:val") or "decimal",
+        "text": _attr(child("lvlText"), "w:val") if child("lvlText") is not None else "",
+        "restart": num("lvlRestart", None) if child("lvlRestart") is not None else None,
+        "legal": child("isLgl") is not None,
+    }
+
+
+def _read_numbering(data: bytes | None) -> tuple[dict, dict]:
+    abstracts: dict[str, dict[int, dict]] = {}
+    nums: dict[str, dict] = {}
+    if not data:
+        return abstracts, nums
+    root = _parse(data)
+    for a in root.iter(_q("w:abstractNum")):
+        abstracts[_attr(a, "w:abstractNumId")] = {
+            int(_attr(lv, "w:ilvl") or 0): _parse_lvl(lv) for lv in a.findall(_q("w:lvl"))
+        }
+    for n in root.iter(_q("w:num")):
+        overrides, lvl_defs = {}, {}
+        for o in n.findall(_q("w:lvlOverride")):
+            k = int(_attr(o, "w:ilvl") or 0)
+            so = o.find(_q("w:startOverride"))
+            if so is not None and _attr(so, "w:val").lstrip("-").isdigit():
+                overrides[k] = int(_attr(so, "w:val"))
+            lv = o.find(_q("w:lvl"))
+            if lv is not None:
+                lvl_defs[k] = _parse_lvl(lv)
+        nums[_attr(n, "w:numId")] = {"abs": _attr(n.find(_q("w:abstractNumId")), "w:val"), "overrides": overrides, "lvl_defs": lvl_defs}
+    return abstracts, nums
+
+
+_ROMAN = [(1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")]
+
+
+def _roman(n: int) -> str:
+    out = ""
+    for v, r in _ROMAN:
+        while n >= v:
+            out += r
+            n -= v
+    return out or str(n)
+
+
+def _letters(n: int) -> str:
+    return chr(97 + (n - 1) % 26) * ((n - 1) // 26 + 1) if n > 0 else str(n)
+
+
+def _format_number(n: int, fmt: str) -> str:
+    if fmt == "decimalZero":
+        return f"0{n}" if 0 <= n < 10 else str(n)
+    if fmt == "lowerLetter":
+        return _letters(n)
+    if fmt == "upperLetter":
+        return _letters(n).upper()
+    if fmt == "lowerRoman":
+        return _roman(n).lower()
+    if fmt == "upperRoman":
+        return _roman(n)
+    return str(n)
+
+
+class _Numberer:
+    """Word list numbering: counters per abstract list (interrupted lists continue), startOverride
+    restarts, deeper levels restart when a higher level advances (w:lvlRestart honoured)."""
+
+    def __init__(self, numbering: tuple[dict, dict]):
+        self.abstracts, self.nums = numbering
+        self.state: dict[str, dict] = {}
+        self.seen: set[str] = set()
+
+    def __call__(self, num_id: str, ilvl: int) -> dict | None:
+        num = self.nums.get(num_id)
+        levels = self.abstracts.get(num["abs"]) if num else None
+        if not levels:
+            return None
+
+        def lvl_of(k):
+            return num["lvl_defs"].get(k) or levels.get(k)
+
+        d = lvl_of(ilvl)
+        if not d:
+            return None
+        st = self.state.setdefault(num["abs"], {"counts": {}, "starts": {}})
+        if num_id not in self.seen:
+            self.seen.add(num_id)
+            for k, v in num["overrides"].items():
+                st["counts"].pop(k, None)
+                st["starts"][k] = v
+
+        def start_of(k):
+            if k in st["starts"]:
+                return st["starts"][k]
+            lv = lvl_of(k)
+            return lv["start"] if lv else 0
+
+        counts = st["counts"]
+        counts[ilvl] = start_of(ilvl) if ilvl not in counts else counts[ilvl] + 1
+        for k in range(ilvl + 1, 9):
+            lv = lvl_of(k)
+            r = lv["restart"] if lv else None
+            if r == 0:
+                continue
+            if r is None or ilvl <= r - 1:
+                counts.pop(k, None)
+        info = {"abs": num["abs"], "ilvl": ilvl, "bullet": d["fmt"] == "bullet", "label": ""}
+        if info["bullet"] or d["fmt"] == "none":
+            return info
+
+        def sub(m):
+            k = int(m.group(1)) - 1
+            lv = lvl_of(k)
+            fmt = "decimal" if d["legal"] else (lv["fmt"] if lv else "decimal")
+            return _format_number(counts.get(k, start_of(k)), fmt)
+
+        info["label"] = re.sub(r"%([1-9])", sub, d["text"]).strip()
+        return info
+
+
+def _numbering_of(ppr, chain: list[dict]) -> tuple[str, int] | None:
+    num_id, ilvl = _num_pr(ppr)
+    if not num_id:
+        st = next((s for s in chain if s.get("numId")), None)
+        if st:
+            num_id = st["numId"]
+            if ilvl is None:
+                ilvl = st.get("ilvl")
+    return (num_id, ilvl or 0) if num_id and num_id != "0" else None
+
+
+def _prepend_run(p, text: str) -> None:
+    r = etree.Element(_q("w:r"))
+    t = etree.SubElement(r, _q("w:t"))
+    t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    t.text = text
+    ppr = p.find(_q("w:pPr"))
+    p.insert(list(p).index(ppr) + 1 if ppr is not None else 0, r)
 
 
 def _set_pstyle(p, style_id: str) -> None:

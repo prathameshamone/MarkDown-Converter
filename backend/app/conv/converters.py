@@ -14,7 +14,7 @@ from markitdown import DocumentConverter, DocumentConverterResult, MarkItDown, S
 from markitdown.converters import DocxConverter, HtmlConverter, PdfConverter, PptxConverter
 
 from .html_md import patch_markitdown, prune_page
-from .markdown import HSPAN, cell_text, escape_heading, escape_inline, placeholder, render_table
+from .markdown import HSPAN, NUM_TOKEN, cell_text, decode_num_token, escape_heading, escape_inline, placeholder, render_table
 from .ooxml import apply_tokens, chart_to_markdown, prepare_docx, xlsx_drawings
 from .pdf import pdf_to_markdown
 
@@ -33,7 +33,9 @@ class MdxDocxConverter(DocxConverter):
         caller = kwargs.pop("style_map", None)
         kwargs["style_map"] = "\n".join(x for x in [caller, *style_map] if x)
         result = super().convert(io.BytesIO(prepared), stream_info, **kwargs)
-        result.markdown = apply_tokens(result.markdown, tokens)
+        md = apply_tokens(result.markdown, tokens)
+        # a list number outside a list item (rare) still keeps its label as text
+        result.markdown = NUM_TOKEN.sub(lambda m: decode_num_token(m.group(1)) + " ", md)
         return result
 
 
