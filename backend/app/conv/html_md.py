@@ -19,13 +19,16 @@ from markitdown.converters._markdownify import _CustomMarkdownify
 from .markdown import (
     HSPAN,
     LS,
+    NUM_TOKEN,
     cell_text,
+    decode_num_token,
+    is_list_marker,
     escape_inline,
     line_start_escape_index,
     meaningful_alt,
     placeholder,
     render_table,
-    unwrap_strong,
+    strip_strong,
 )
 
 _BLOCKS = {
@@ -102,6 +105,9 @@ class MdxMarkdownify(_CustomMarkdownify):
         options.setdefault("bullets", "-")
         options.setdefault("newline_style", "backslash")
         options.setdefault("escape_misc", False)
+        # E = mc<sup>2</sup>, H<sub>2</sub>O: without the tags "mc2" would change the meaning
+        options.setdefault("sup_symbol", "<sup>")
+        options.setdefault("sub_symbol", "<sub>")
         super().__init__(**options)
 
     # ---------------------------------------------------------------- text & escaping
@@ -113,10 +119,38 @@ class MdxMarkdownify(_CustomMarkdownify):
         return escape_inline(text) if text else ""
 
     # ---------------------------------------------------------------- headings
+    def convert_a(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:  # type: ignore[override]
+        """A link title that only repeats the link text is dropped (see linkReplacement in html.js)."""
+        title = el.get("title")
+        if title:
+            def norm(t: str) -> str:
+                return re.sub(r"\s+", " ", re.sub(r"[*_`]", "", re.sub(r"\\(.)", r"\1", t))).strip().lower()
+
+            if norm(title) == norm(text or ""):
+                del el.attrs["title"]
+        return super().convert_a(el, text, *args, **kwargs)
+
+    def convert_li(self, el: Any, text: str, parent_tags: Any) -> str:  # type: ignore[override]
+        """Word list numbers (see ooxml.py): the real label replaces the position-based one."""
+        stripped = (text or "").strip()
+        m = NUM_TOKEN.match(stripped)
+        if not m:
+            return super().convert_li(el, text, parent_tags)
+        label = decode_num_token(m.group(1))
+        rest = stripped[m.end():].lstrip(" \t")
+        if is_list_marker(label):
+            bullet = label + " "
+        else:
+            bullet = self.options["bullets"][0] + " "
+            rest = f"{label} {rest}"
+        indent = " " * len(bullet)
+        lines = rest.split("\n")
+        return bullet + lines[0] + "".join("\n" + (indent + ln if ln.strip() else "") for ln in lines[1:]) + "\n"
+
     def convert_hN(self, n: int, el: Any, text: str, parent_tags: Any) -> str:  # noqa: N802
         if "_inline" in parent_tags:
             return text
-        text = unwrap_strong(re.sub(r"\s+", " ", re.sub(r"\\?\n+", " ", text)).strip())
+        text = strip_strong(re.sub(r"\s+", " ", re.sub(r"\\?\n+", " ", text)).strip())  # headings render bold
         return f"\n\n{'#' * max(1, min(6, n))} {text}\n\n" if text else ""
 
     def convert_hn(self, n: int, el: Any, text: str, convert_as_inline: bool = False, **kwargs: Any) -> str:
@@ -199,7 +233,7 @@ class MdxMarkdownify(_CustomMarkdownify):
                     while len(row) < col + cs:
                         row.append(None)
                     for dc in range(cs):
-                        row[col + dc] = value if dc == 0 else HSPAN  # vertical merges repeat the text
+                        row[col + dc] = value if dr == 0 and dc == 0 else HSPAN  # merged text written once
                 col += cs
 
         cap = el.find("caption", recursive=False)
@@ -247,6 +281,165 @@ def patch_markitdown() -> None:
         if hasattr(m, "_CustomMarkdownify"):
             m._CustomMarkdownify = MdxMarkdownify
     _PATCHED = True
+
+
+# ------------------------------------------------------------------ page clutter and hidden text
+
+_HIDDEN_STYLE = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!\s*important\s*)?(?=;|$)", re.I)
+_DISPLAY = re.compile(r"(?:^|;)\s*display\s*:\s*([a-z-]+)", re.I)
+_SIMPLE_SEL = re.compile(r"^([a-z][a-z0-9-]*)?([.#])([A-Za-z_][\w-]*)$")
+_TOKEN = re.compile(r"[.#][A-Za-z_][\w-]*")
+_SKIP_LINK = re.compile(r"^\s*skip\b", re.I)
+_CLUTTER = re.compile(r"(?:^|[-_])(?:cookies?|consent|gdpr|advert|advertisement|ads?|promo|sponsor(?:ed)?)(?:[-_]|$)", re.I)
+
+
+def _css_rules(css: str, top: bool = True):
+    """(selector, declarations, top level) of every rule; at-rule blocks (@media) are nested."""
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    i, n = 0, len(css)
+    while i < n:
+        j = css.find("{", i)
+        if j < 0:
+            return
+        sel = css[i:j].rsplit(";", 1)[-1].strip()  # after "@import ...;" statements
+        depth, k = 1, j + 1
+        while k < n and depth:
+            depth += {"{": 1, "}": -1}.get(css[k], 0)
+            k += 1
+        body = css[j + 1 : k - 1]
+        if sel.startswith("@"):
+            yield from _css_rules(body, False)
+        else:
+            yield sel, body, top
+        i = k
+
+
+def hidden_selectors(css_texts: list[str]) -> set[tuple[str, str, str]]:
+    """(tag or "", "." or "#", name) that the page's own CSS hides with a simple top-level rule
+    (.menu { display: none }) and no rule anywhere shows again (@media ... { .menu { display: block } })."""
+    hidden, shown = set(), set()
+    for css in css_texts:
+        for sel, body, top in _css_rules(css):
+            m = _DISPLAY.findall(body)
+            if not m:
+                continue
+            if m[-1].lower() == "none":
+                if top:
+                    for part in sel.split(","):
+                        sm = _SIMPLE_SEL.match(part.strip())
+                        if sm:
+                            hidden.add(((sm.group(1) or "").lower(), sm.group(2), sm.group(3)))
+            else:
+                shown |= set(_TOKEN.findall(sel))
+    return {h for h in hidden if h[1] + h[2] not in shown}
+
+
+def _is_hidden(el: Tag, rules: set) -> bool:
+    if el.has_attr("hidden") and str(el.get("hidden")).lower() != "until-found":
+        return True
+    if _HIDDEN_STYLE.search(el.get("style") or ""):
+        return True
+    if rules:
+        tag = el.name.lower()
+        names = [(".", c) for c in el.get("class") or []] + ([("#", el["id"])] if el.get("id") else [])
+        for kind, name in names:
+            if (tag, kind, name) in rules or ("", kind, name) in rules:
+                return True
+    return False
+
+
+def _text_len(el: Any) -> int:
+    return len(re.sub(r"\s+", "", el.get_text() if isinstance(el, Tag) else str(el)))
+
+
+def _under(el: Tag, ids: set) -> bool:
+    """el or one of its ancestors is in ids (element identities)."""
+    return id(el) in ids or any(id(p) in ids for p in el.parents)
+
+
+HIDDEN_MARK = "(hidden on the page)"
+_FIRST_INSIDE = {"table": ("td", "th"), "thead": ("td", "th"), "tbody": ("td", "th"), "tfoot": ("td", "th"),
+                 "tr": ("td", "th"), "ul": ("li",), "ol": ("li",), "menu": ("li",), "dl": ("dt", "dd")}
+
+
+# elements the mark goes in front of (no text of their own, or text that must stay as is)
+_BEFORE = {"img", "br", "hr", "input", "pre", "code", "svg", "canvas", "video", "audio", "picture", "iframe",
+           "object", "embed", "select", "textarea", "math"}
+# blocks the mark goes into (so it starts their first line) rather than in front of
+_INTO = {"p", "div", "section", "article", "aside", "main", "header", "footer", "blockquote", "figure",
+         "figcaption", "details", "summary", "h1", "h2", "h3", "h4", "h5", "h6", "li", "dt", "dd", "td", "th",
+         "span", "a", "strong", "b", "em", "i", "label", "center", "font", "small"}
+
+
+def _mark_hidden(el: Tag) -> None:
+    """Puts HIDDEN_MARK at the start of the first line of a hidden block that holds text or an image."""
+    if not el.get_text().strip() and el.name != "img" and not el.find("img"):
+        return  # nothing a reader could lose
+    if el.name in _BEFORE:
+        el.insert_before(NavigableString(" " + HIDDEN_MARK + " "))
+        return
+    target = el
+    while True:
+        if target.name in _FIRST_INSIDE:
+            cell = target.find(_FIRST_INSIDE[target.name])
+            if cell is None:
+                target.insert_before(NavigableString(" " + HIDDEN_MARK + " "))
+                return
+            target = cell
+            continue
+        first = next((c for c in target.children
+                      if isinstance(c, Tag) or (isinstance(c, NavigableString) and str(c).strip())), None)
+        if isinstance(first, Tag) and (first.name in _INTO or first.name in _FIRST_INSIDE) \
+                and (first.get_text().strip() or first.find("img")):
+            target = first
+            continue
+        target.insert(0, NavigableString(HIDDEN_MARK + " "))
+        return
+
+
+def prune_page(body: Tag, css_texts: list[str]) -> Tag:
+    """Removes skip links and, when the page marks its content with <main> or <article>, the
+    page's navigation, header and cookie or ad banners around it (unless that would leave
+    little text). Hidden elements (hidden attribute, display:none, visibility:hidden, also by a
+    simple rule in the page's own CSS) are kept, marked HIDDEN_MARK once per hidden block, so
+    nothing in the file is lost. Mirrors prunePage in html.js."""
+    rules = hidden_selectors(css_texts)
+    drop: list[Tag] = []
+    dropped: set[int] = set()
+
+    def mark(el: Tag) -> None:
+        if not _under(el, dropped):
+            drop.append(el)
+            dropped.add(id(el))
+
+    for el in body.find_all("a"):
+        if (el.get("href") or "").startswith("#") and _SKIP_LINK.match(el.get_text()):
+            mark(el)
+    mains = body.find_all(lambda t: t.name in ("main", "article") or (t.get("role") or "").lower() == "main")
+    if any(len(el.get_text().split()) >= 20 for el in mains):
+        content = {id(m) for m in mains}
+        around = {id(p) for m in mains for p in m.parents}
+        for el in body.find_all(True):
+            if id(el) in around or _under(el, content):
+                continue  # the content, inside it, or around it
+            role = (el.get("role") or "").lower()
+            tokens = list(el.get("class") or []) + ([el["id"]] if el.get("id") else [])
+            if el.name in ("nav", "header") or role in ("navigation", "banner") or any(_CLUTTER.search(t) for t in tokens):
+                mark(el)
+    total = _text_len(body)
+    removed = sum(_text_len(el) for el in drop)
+    if not (total and total - removed < 0.25 * total):  # else most of the page would go: keep it
+        for el in drop:
+            el.decompose()
+    hidden: set[int] = set()
+    blocks = []
+    for el in body.find_all(True):
+        if _is_hidden(el, rules) and not _under(el, hidden):
+            hidden.add(id(el))
+            blocks.append(el)
+    for el in blocks:
+        _mark_hidden(el)
+    return body
 
 
 def html_to_markdown(html: str) -> str:

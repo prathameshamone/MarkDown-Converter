@@ -36,7 +36,9 @@ export async function convertLocally(blob, name) {
   if (ext === "docx") return docxToMarkdown(await blob.arrayBuffer());
   if (SHEETS.has(ext)) return sheetToMarkdown(await blob.arrayBuffer(), ext);
   if (HTML.has(ext)) {
-    // A local file is converted whole (no article extraction), so nothing is dropped.
+    // A local file is converted whole (no article extraction): skip links and, around a
+    // <main>/<article>, the page's navigation, header and cookie/ad banners are dropped; hidden
+    // elements are kept, marked "(hidden on the page)" (prunePage in html.js).
     const r = htmlStringToMarkdown(await blob.text(), null, { readability: false });
     return { markdown: r.markdown, title: r.title || null };
   }

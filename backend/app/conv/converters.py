@@ -11,9 +11,9 @@ from typing import Any, BinaryIO
 
 from lxml import etree
 from markitdown import DocumentConverter, DocumentConverterResult, MarkItDown, StreamInfo
-from markitdown.converters import DocxConverter, PdfConverter, PptxConverter
+from markitdown.converters import DocxConverter, HtmlConverter, PdfConverter, PptxConverter
 
-from .html_md import patch_markitdown
+from .html_md import patch_markitdown, prune_page
 from .markdown import HSPAN, cell_text, escape_heading, escape_inline, placeholder, render_table
 from .ooxml import apply_tokens, chart_to_markdown, prepare_docx, xlsx_drawings
 from .pdf import pdf_to_markdown
@@ -153,6 +153,24 @@ class MdxCsvConverter(DocumentConverter):
         return DocumentConverterResult(markdown=render_table(rows))
 
 
+# ------------------------------------------------------------------ HTML pages
+
+class MdxHtmlConverter(HtmlConverter):
+    """HTML files and web pages: hidden text, skip links and the page's navigation, header and
+    banners are removed first (prune_page; the page's <style> rules are read before markitdown
+    drops them). DOCX and the other formats that go through HTML are not affected."""
+
+    def convert(self, file_stream: BinaryIO, stream_info: StreamInfo, **kwargs: Any) -> DocumentConverterResult:
+        from bs4 import BeautifulSoup
+
+        soup = BeautifulSoup(file_stream, "html.parser", from_encoding=stream_info.charset or "utf-8")
+        body = soup.find("body")
+        if body is not None:
+            prune_page(body, [st.get_text() for st in soup("style")])
+        data = io.BytesIO(str(soup).encode("utf-8"))
+        return super().convert(data, stream_info.copy_and_update(charset="utf-8"), **kwargs)
+
+
 # ------------------------------------------------------------------ PPTX
 
 class MdxPptxConverter(PptxConverter):
@@ -233,7 +251,7 @@ def build_markitdown() -> MarkItDown:
     patch_markitdown()
     md = MarkItDown(enable_plugins=False)
     # Registered last at the same priority, so they are tried before the built-in converters.
-    for conv in (MdxCsvConverter(), MdxXlsConverter(), MdxXlsxConverter(), MdxPptxConverter(), MdxDocxConverter(), MdxPdfConverter()):
+    for conv in (MdxCsvConverter(), MdxXlsConverter(), MdxXlsxConverter(), MdxPptxConverter(), MdxDocxConverter(), MdxPdfConverter(), MdxHtmlConverter()):
         md.register_converter(conv, priority=0.0)
     md._converters = [  # noqa: SLF001 - see _KeepCodeResult
         dataclasses.replace(reg, converter=_Protected(reg.converter)) for reg in md._converters

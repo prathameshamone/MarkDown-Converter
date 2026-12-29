@@ -47,10 +47,13 @@ export function escapeInline(text) {
         out += next === "(" ? "\\]" : "]"; // only `](` can form a link or image
         break;
       case "<":
-        out += next !== undefined && /[A-Za-z/!?]/.test(next) ? "\\<" : "<"; // raw HTML / autolink
+        // raw HTML / autolink; at the end of a text node the next character is unknown (HTML
+        // split across nodes, e.g. syntax-highlighted "<" + "h1>"), so escape to be safe
+        out += next === undefined || /[A-Za-z/!?]/.test(next) ? "\\<" : "<";
         break;
       case "&":
-        out += /^&(#\d+|#x[0-9a-f]+|[a-z][a-z0-9]*);/i.test(text.slice(i, i + 40)) ? "\\&" : "&"; // entity
+        // entity; "&" ending a text node may continue in the next one
+        out += next === undefined || /^&(#\d+|#x[0-9a-f]+|[a-z][a-z0-9]*);/i.test(text.slice(i, i + 40)) ? "\\&" : "&";
         break;
       default:
         out += c;
@@ -120,47 +123,58 @@ export function cellText(md) {
     .replace(/\u00a0/g, " ")
     .trim()
     .replace(/(?:(?<!\\)\\|[ \t]{2,})?[ \t]*\n\s*/g, "<br>")
-    .replace(/(?<!\\)\|/g, "\\|")
+    // a pipe is already escaped only after an odd number of backslashes ("\\|" = escaped backslash + bare pipe)
+    .replace(/(?<!\\)((?:\\\\)*)\|/g, "$1\\|")
+    // a lone backslash at the end would escape the pipe that closes the cell
+    .replace(/(?<!\\)((?:\\\\)*)\\$/, "$1\\\\")
     .replace(/[ \t]{2,}/g, " ");
 }
 
+// ------------------------------------------------------------------ list numbers
+
+/**
+ * A list item's real number (from Word's numbering) travels through mammoth/turndown as a
+ * token at the start of the item: "MDXNUM" + hex(label) + "X" (hex survives any escaping).
+ */
+export const numToken = (label) =>
+  "MDXNUM" + Array.from(new TextEncoder().encode(label), (b) => b.toString(16).padStart(2, "0")).join("") + "X";
+export const NUM_TOKEN = /MDXNUM((?:[0-9a-f]{2})*)X/g;
+export const decodeNumToken = (hex) => new TextDecoder().decode(Uint8Array.from(hex.match(/../g) || [], (h) => parseInt(h, 16)));
+/** A label Markdown accepts as an ordered-list marker ("12." / "3)"). */
+export const isListMarker = (label) => /^\d{1,9}[.)]$/.test(label);
+
 const SPAN = Symbol("span");
-/** Marks a grid position covered by a horizontally merged cell. */
+/** Marks a grid position covered by a merged cell (its text is written once, top-left). */
 export const HSPAN = SPAN;
 
 /**
  * Renders a grid of single-line cell strings as a GFM table.
  * - headerRows > 1 are merged into one header ("Group / Sub")
  * - no header (0): the first non-empty row becomes the header (GFM requires one)
- * - HSPAN positions repeat their text in header rows and are empty elsewhere
- * - fully empty rows and fully empty columns are dropped; rows are padded to one width
+ * - HSPAN positions (covered by a merged cell) are empty: merged text is written once
+ * - fully empty rows and fully empty columns are dropped, but a column covered by a merge is
+ *   kept so the column count does not change; rows are padded to one width
  */
 export function renderTable(grid, { headerRows = 1 } = {}) {
   const width = grid.reduce((w, r) => Math.max(w, r.length), 0);
   if (!width) return "";
-  const resolve = (row, inHeader) => {
-    const out = [];
-    for (let i = 0; i < width; i++) {
-      const v = row[i];
-      if (v === SPAN) out.push(inHeader ? (out[i - 1] ?? "") : "");
-      else out.push((v ?? "").trim());
-    }
-    return out;
-  };
+  const resolve = (row) => Array.from({ length: width }, (_, i) => (row[i] === SPAN ? "" : unboldCell((row[i] ?? "").trim())));
+  const spanned = new Set();
+  for (const row of grid) row.forEach((v, i) => v === SPAN && spanned.add(i));
   const empty = (r) => r.every((c) => !c);
-  let head = grid.slice(0, headerRows).map((r) => resolve(r, true)).filter((r) => !empty(r));
-  let body = grid.slice(headerRows).map((r) => resolve(r, false)).filter((r) => !empty(r));
+  let head = grid.slice(0, headerRows).map(resolve).filter((r) => !empty(r));
+  let body = grid.slice(headerRows).map(resolve).filter((r) => !empty(r));
   if (!head.length) {
     if (!body.length) return "";
     head = [body.shift()];
   }
-  const keep = [...Array(width).keys()].filter((i) => head.some((r) => r[i]) || body.some((r) => r[i]));
+  const keep = [...Array(width).keys()].filter((i) => spanned.has(i) || head.some((r) => r[i]) || body.some((r) => r[i]));
   head = head.map((r) => keep.map((i) => r[i]));
   body = body.map((r) => keep.map((i) => r[i]));
   const header = keep.map((_, j) => {
     const parts = [];
     for (const r of head) {
-      const v = unwrapStrong(r[j]); // header cells render bold already
+      const v = r[j]; // (bold already dropped by unboldCell)
       if (v && parts[parts.length - 1] !== v) parts.push(v);
     }
     return parts.join(" / ");
@@ -168,6 +182,32 @@ export function renderTable(grid, { headerRows = 1 } = {}) {
   // Compact rows (`|a|b|`): renders the same as `| a | b |` and costs fewer tokens.
   const line = (cells) => "|" + cells.join("|") + "|";
   return [line(header), "|" + header.map(() => "---").join("|") + "|", ...body.map(line)].join("\n");
+}
+
+/**
+ * Heading text: bold markers are dropped anywhere in it (headings render bold already), so
+ * "3.3 **Staffing**" and "**3.3 Staffing**" both become "3.3 Staffing". Text with code spans
+ * only loses a bold span that covers all of it.
+ */
+export function stripStrong(s) {
+  if (s.includes("`")) return unwrapStrong(s);
+  return s.replace(/(?<!\\)\*\*/g, "").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Table cells: bold covering the whole cell (or each whole line of it, split at <br>) is
+ * dropped: header rows and label columns read the same without it. Bold inside a sentence
+ * ("costs **rose** 5%") stays. Cells with code spans are left alone.
+ */
+export function unboldCell(s) {
+  if (!s.includes("**") || s.includes("`")) return s;
+  return s
+    .split("<br>")
+    .map((part) => {
+      const outside = part.replace(/(?<!\\)\*\*[\s\S]*?(?<!\\)\*\*/g, "");
+      return /^[\s\p{P}]*$/u.test(outside) ? part.replace(/(?<!\\)\*\*/g, "") : part;
+    })
+    .join("<br>");
 }
 
 /** `**text**` -> `text` when the whole string is one bold span (headings, header cells). */

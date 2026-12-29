@@ -77,7 +77,7 @@ def test_render_table_empty_cells_rows_columns():
 
 def test_render_table_merged_header_rows():
     md = render_table([["Sensor", "Temp", HSPAN], ["Sensor", "Min", "Max"], ["S-1", "wide", HSPAN]], header_rows=2)
-    assert md == "|Sensor|Temp / Min|Temp / Max|\n|---|---|---|\n|S-1|wide||"
+    assert md == "|Sensor|Temp / Min|Max|\n|---|---|---|\n|S-1|wide||"
 
 
 def test_render_table_without_header_and_bold_header():
@@ -117,3 +117,65 @@ def test_clean_markdown_base64_and_strip_options():
     assert clean_markdown("![Logo](data:image/png;base64,AAAA)") == "[Image not converted]\n"
     assert clean_markdown("![Map](https://x/y.png) [docs](https://d)", strip_images=True, strip_links=True) == "[Image: Map] docs\n"
     assert clean_markdown("```\n![x](data:a,b)\n```") == "```\n![x](data:a,b)\n```\n"
+
+
+# ---- heading levels and merged cells
+
+from app.conv.markdown import normalize_heading_levels, strip_strong  # noqa: E402
+
+
+def test_heading_levels_renumbered():
+    assert normalize_heading_levels("## A\n\n#### B\n\n## C\n\n#### D") == "# A\n\n## B\n\n# C\n\n## D"
+
+
+def test_heading_never_skips_a_level():
+    assert normalize_heading_levels("# A\n\n### B\n\n## C\n\n### D") == "# A\n\n## B\n\n## C\n\n### D"
+
+
+def test_heading_normalisation_leaves_code_alone():
+    src = "## A\n\n```\n## not a heading\n```\n\n\\## not a heading either\n\n    ### indented code"
+    assert normalize_heading_levels(src) == "# A\n\n```\n## not a heading\n```\n\n\\## not a heading either\n\n    ### indented code"
+
+
+def test_strip_strong():
+    assert strip_strong("3.3 **Staffing**") == "3.3 Staffing"
+    assert strip_strong("**All** of **it**") == "All of it"
+    assert strip_strong("Use `a**b` here") == "Use `a**b` here"
+    assert strip_strong("5 \\*\\* 2") == "5 \\*\\* 2"
+
+
+def test_merged_cells_written_once():
+    grid = [["H1", "H2", "H3"], ["Big", HSPAN, "x"], [HSPAN, HSPAN, "y"]]
+    assert render_table(grid) == "|H1|H2|H3|\n|---|---|---|\n|Big||x|\n|||y|"
+    assert render_table([["Group", HSPAN, "C"], ["a", HSPAN, "c"]]) == "|Group||C|\n|---|---|---|\n|a||c|"
+
+
+def test_whole_cell_bold_dropped():
+    grid = [["**Item**", "**Value**"], ["**Voltage**", "Uses the **fast** range"], ["**Name**:", "**a**<br>**b**"], ["`**x**`", "**A** and **B**"]]
+    assert render_table(grid) == (
+        "|Item|Value|\n|---|---|\n|Voltage|Uses the **fast** range|\n|Name:|a<br>b|\n|`**x**`|**A** and **B**|"
+    )
+
+
+def test_trailing_angle_and_ampersand_escaped():
+    assert escape_inline("<") == "\\<"
+    assert escape_inline("a < b") == "a < b"
+    assert escape_inline("&") == "\\&"
+    assert escape_inline("R&D") == "R&D"
+
+
+def _cell_breaks(row: str) -> int:
+    """Pipes Markdown reads as column breaks: those after an even number of backslashes."""
+    return len(re.findall(r"(?<!\\)(?:\\\\)*\|", row))
+
+
+def test_pipe_after_a_backslash_is_still_escaped():
+    # source "\|": the backslash becomes \\ and the pipe must still be escaped (\\\|);
+    # "\\|" alone is an escaped backslash and a bare pipe, which splits the cell
+    assert cell_text(escape_inline("must become \\|")) == "must become \\\\\\|"
+    assert cell_text("a\\\\|b") == "a\\\\\\|b"
+    assert cell_text("a\\\\\\|b") == "a\\\\\\|b"  # already escaped: unchanged
+    assert cell_text("A\\|B") == "A\\|B"
+    for text in ["must become \\|", "Escape | as \\|, then", "a \\\\| b", "end \\"]:
+        row = render_table([["H", "Next"], [cell_text(escape_inline(text)), "x"]]).split("\n")[2]
+        assert _cell_breaks(row) == 3, row  # |cell|x|

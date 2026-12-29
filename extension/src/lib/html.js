@@ -4,7 +4,7 @@ import { Readability } from "@mozilla/readability";
 import TurndownService from "turndown";
 import { strikethrough, taskListItems } from "turndown-plugin-gfm";
 import {
-  HSPAN, LS, cellText, escapeInline, lineStartEscapeIndex, meaningfulAlt, placeholder, renderTable, unwrapStrong,
+  HSPAN, LS, cellText, escapeInline, lineStartEscapeIndex, meaningfulAlt, placeholder, renderTable, stripStrong, decodeNumToken, isListMarker,
 } from "./markdown.js";
 
 // Private-use characters delimit cells/rows while Turndown converts a table bottom-up.
@@ -112,8 +112,8 @@ function tableReplacement(content, node) {
       for (let dr = 0; dr < rs; dr++) {
         grid[r + dr] ??= [];
         for (let dc = 0; dc < cs; dc++) {
-          // vertical merges repeat the text so every row stays self-contained
-          grid[r + dr][col + dc] = dc === 0 ? text : HSPAN;
+          // merged text is written once (top-left); the other covered cells stay empty
+          grid[r + dr][col + dc] = dr === 0 && dc === 0 ? text : HSPAN;
         }
       }
       col += cs;
@@ -209,6 +209,27 @@ function makeTurndown() {
   td.addRule("tableCaption", { filter: "caption", replacement: (c) => CAP_OPEN + c + CAP_CLOSE });
   td.addRule("table", { filter: "table", replacement: tableReplacement });
   td.addRule("image", { filter: "img", replacement: imageReplacement });
+  // E = mc<sup>2</sup>, H<sub>2</sub>O: without the tags "mc2" would change the meaning
+  td.addRule("supSub", {
+    filter: ["sup", "sub"],
+    replacement: (c, node) => {
+      const tag = node.nodeName.toLowerCase();
+      const m = c.match(/^(\s*)([\s\S]*?)(\s*)$/);
+      return m[2] ? `${m[1]}<${tag}>${m[2]}</${tag}>${m[3]}` : c;
+    },
+  });
+  td.addRule("preformatted", {
+    // <pre> without <code> (syntax highlighters, wikis): a fenced block keeps its lines and
+    // needs no escapes. Inside table cells cells stay single-line text instead.
+    filter: (node) => node.nodeName === "PRE" && node.firstChild?.nodeName !== "CODE" && !inCell(node),
+    replacement: (_c, node) => {
+      const text = node.textContent.replace(/\n$/, "");
+      const longest = Math.max(2, ...(text.match(/`+/g) || []).map((r) => r.length));
+      const fence = "`".repeat(longest + 1);
+      return `\n\n${fence}\n${text}\n${fence}\n\n`;
+    },
+  });
+  td.addRule("link", { filter: (node) => node.nodeName === "A" && !!node.getAttribute("href"), replacement: linkReplacement });
   td.addRule("graphic", {
     filter: (node) => ["SVG", "CANVAS"].includes(node.nodeName.toUpperCase()),
     replacement: (_c, node) => graphicBlock(node),
@@ -216,8 +237,8 @@ function makeTurndown() {
   td.addRule("heading", {
     filter: ["h1", "h2", "h3", "h4", "h5", "h6"],
     replacement: (content, node) => {
-      // one line; a heading that is bold all over renders the same without the **
-      const text = unwrapStrong(content.replace(/\\?\n+/g, " ").replace(/\s+/g, " ").trim());
+      // one line; headings render bold already, so ** inside them is dropped
+      const text = stripStrong(content.replace(/\\?\n+/g, " ").replace(/\s+/g, " ").trim());
       return text ? `\n\n${"#".repeat(+node.nodeName.charAt(1))} ${text}\n\n` : "";
     },
   });
@@ -231,12 +252,50 @@ function makeTurndown() {
         const index = Array.from(parent.children).indexOf(node);
         prefix = `${(Number.isFinite(start) ? start : 1) + index}. `;
       }
+      content = content.replace(/^\n+/, "");
+      // Word list numbers (see ooxml.js): the real label replaces the position-based one
+      const tok = /^MDXNUM((?:[0-9a-f]{2})*)X[ \t]*/.exec(content);
+      if (tok) {
+        const label = decodeNumToken(tok[1]);
+        content = content.slice(tok[0].length);
+        if (isListMarker(label)) prefix = label + " ";
+        else {
+          prefix = options.bulletListMarker + " ";
+          content = label + " " + content;
+        }
+      }
       const pad = " ".repeat(prefix.length);
-      content = content.replace(/^\n+/, "").replace(/\n+$/, "\n").replace(/\n/gm, "\n" + pad);
+      content = content.replace(/\n+$/, "\n").replace(/\n/gm, "\n" + pad);
       return prefix + content + (node.nextSibling && !/\n$/.test(content) ? "\n" : "");
     },
   });
   return td;
+}
+
+function inCell(node) {
+  for (let p = node.parentNode; p; p = p.parentNode) if (p.nodeName === "TD" || p.nodeName === "TH") return true;
+  return false;
+}
+
+/**
+ * Links. Parentheses in the URL stay unescaped when balanced (CommonMark allows that); a URL
+ * with spaces or unbalanced parentheses uses <...>. A title that only repeats the link text
+ * (Wikipedia adds one to nearly every link) is dropped; any other title is kept.
+ */
+function linkReplacement(content, node) {
+  const href = node.getAttribute("href");
+  if (!content.trim()) return content;
+  let depth = 0;
+  let balanced = true;
+  for (const ch of href) {
+    if (ch === "(") depth++;
+    else if (ch === ")" && --depth < 0) balanced = false;
+  }
+  const dest = /[\s<>]/.test(href) || !balanced || depth !== 0 ? `<${href.replace(/[<>]/g, (c) => encodeURIComponent(c))}>` : href;
+  const norm = (t) => t.replace(/\\(.)/g, "$1").replace(/[*_`]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+  const title = (node.getAttribute("title") || "").replace(/\s+/g, " ").trim();
+  const titlePart = title && norm(title) !== norm(content) ? ` "${title.replace(/"/g, '\\"')}"` : "";
+  return `[${content}](${dest}${titlePart})`;
 }
 
 let _td;
@@ -253,6 +312,162 @@ export function htmlToMarkdown(input) {
   return _td.turndown(root).replace(MARKERS, "").replace(new RegExp(LS, "g"), "");
 }
 
+// ------------------------------------------------------------------ page clutter and hidden text
+
+const HIDDEN_STYLE = /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!\s*important\s*)?(?=;|$)/i;
+const DISPLAY = /(?:^|;)\s*display\s*:\s*([a-z-]+)/gi;
+const SIMPLE_SEL = /^([a-z][a-z0-9-]*)?([.#])([A-Za-z_][\w-]*)$/;
+const TOKEN = /[.#][A-Za-z_][\w-]*/g;
+const SKIP_LINK = /^\s*skip\b/i;
+const CLUTTER = /(?:^|[-_])(?:cookies?|consent|gdpr|advert|advertisement|ads?|promo|sponsor(?:ed)?)(?:[-_]|$)/i;
+
+/** [selector, declarations, top level] of every rule; at-rule blocks (@media) are nested. */
+function* cssRules(css, top = true) {
+  css = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  let i = 0;
+  while (i < css.length) {
+    const j = css.indexOf("{", i);
+    if (j < 0) return;
+    const sel = css.slice(i, j).split(";").pop().trim(); // after "@import ...;" statements
+    let depth = 1, k = j + 1;
+    while (k < css.length && depth) {
+      if (css[k] === "{") depth++;
+      else if (css[k] === "}") depth--;
+      k++;
+    }
+    const body = css.slice(j + 1, k - 1);
+    if (sel.startsWith("@")) yield* cssRules(body, false);
+    else yield [sel, body, top];
+    i = k;
+  }
+}
+
+/**
+ * "tag|kind|name" keys ("" tag for any) that the page's own CSS hides with a simple top-level
+ * rule (.menu { display: none }) and no rule anywhere shows again (@media … { .menu { display: block } }).
+ */
+export function hiddenSelectors(cssTexts) {
+  const hidden = new Set();
+  const shown = new Set();
+  for (const css of cssTexts) {
+    for (const [sel, body, top] of cssRules(css)) {
+      const m = [...body.matchAll(DISPLAY)];
+      if (!m.length) continue;
+      if (m[m.length - 1][1].toLowerCase() === "none") {
+        if (!top) continue;
+        for (const part of sel.split(",")) {
+          const sm = part.trim().match(SIMPLE_SEL);
+          if (sm) hidden.add(`${(sm[1] || "").toLowerCase()}|${sm[2]}|${sm[3]}`);
+        }
+      } else for (const t of sel.match(TOKEN) || []) shown.add(t);
+    }
+  }
+  return new Set([...hidden].filter((h) => { const [, kind, name] = h.split("|"); return !shown.has(kind + name); }));
+}
+
+function isHidden(el, rules) {
+  if (el.hasAttribute("hidden") && String(el.getAttribute("hidden")).toLowerCase() !== "until-found") return true;
+  if (HIDDEN_STYLE.test(el.getAttribute("style") || "")) return true;
+  if (rules.size) {
+    const tag = el.nodeName.toLowerCase();
+    const names = (el.getAttribute("class") || "").split(/\s+/).filter(Boolean).map((c) => [".", c]);
+    if (el.getAttribute("id")) names.push(["#", el.getAttribute("id")]);
+    for (const [kind, name] of names) if (rules.has(`${tag}|${kind}|${name}`) || rules.has(`|${kind}|${name}`)) return true;
+  }
+  return false;
+}
+
+const textLen = (el) => (el.textContent || "").replace(/\s+/g, "").length;
+const under = (el, set) => { for (let n = el; n; n = n.parentNode) if (set.has(n)) return true; return false; };
+
+export const HIDDEN_MARK = "(hidden on the page)";
+const FIRST_INSIDE = {
+  TABLE: ["TD", "TH"], THEAD: ["TD", "TH"], TBODY: ["TD", "TH"], TFOOT: ["TD", "TH"], TR: ["TD", "TH"],
+  UL: ["LI"], OL: ["LI"], MENU: ["LI"], DL: ["DT", "DD"],
+};
+
+// elements the mark goes in front of (no text of their own, or text that must stay as is)
+const BEFORE = new Set(["IMG", "BR", "HR", "INPUT", "PRE", "CODE", "SVG", "CANVAS", "VIDEO", "AUDIO", "PICTURE", "IFRAME",
+  "OBJECT", "EMBED", "SELECT", "TEXTAREA", "MATH"]);
+// blocks the mark goes into (so it starts their first line) rather than in front of
+const INTO = new Set(["P", "DIV", "SECTION", "ARTICLE", "ASIDE", "MAIN", "HEADER", "FOOTER", "BLOCKQUOTE", "FIGURE",
+  "FIGCAPTION", "DETAILS", "SUMMARY", "H1", "H2", "H3", "H4", "H5", "H6", "LI", "DT", "DD", "TD", "TH",
+  "SPAN", "A", "STRONG", "B", "EM", "I", "LABEL", "CENTER", "FONT", "SMALL"]);
+
+const hasContent = (el) => !!(el.textContent || "").trim() || el.nodeName === "IMG" || el.getElementsByTagName("img").length > 0;
+
+function firstDescendant(el, names) {
+  for (const d of Array.from(el.getElementsByTagName("*"))) if (names.includes(d.nodeName)) return d;
+  return null;
+}
+
+/** Puts HIDDEN_MARK at the start of the first line of a hidden block that holds text or an image. */
+function markHidden(el) {
+  if (!hasContent(el)) return; // nothing a reader could lose
+  const doc = el.ownerDocument;
+  const before = (n) => n.parentNode?.insertBefore(doc.createTextNode(" " + HIDDEN_MARK + " "), n);
+  if (BEFORE.has(el.nodeName.toUpperCase())) return before(el);
+  let target = el;
+  for (;;) {
+    if (FIRST_INSIDE[target.nodeName]) {
+      const cell = firstDescendant(target, FIRST_INSIDE[target.nodeName]);
+      if (!cell) return before(target);
+      target = cell;
+      continue;
+    }
+    const first = Array.from(target.childNodes).find((c) => c.nodeType === 1 || (c.nodeType === 3 && c.nodeValue.trim()));
+    if (first?.nodeType === 1 && (INTO.has(first.nodeName.toUpperCase()) || FIRST_INSIDE[first.nodeName]) && hasContent(first)) {
+      target = first;
+      continue;
+    }
+    target.insertBefore(doc.createTextNode(HIDDEN_MARK + " "), target.firstChild);
+    return;
+  }
+}
+
+/**
+ * Removes skip links and, when the page marks its content with <main> or <article>, the page's
+ * navigation, header and cookie or ad banners around it (unless that would leave little text).
+ * Hidden elements (hidden attribute, display:none, visibility:hidden, also by a simple rule in
+ * the page's own CSS) are kept, marked HIDDEN_MARK once per hidden block, so nothing in the file
+ * is lost. Changes root (pass a copy). Mirrors prune_page in html_md.py.
+ */
+export function prunePage(root, cssTexts) {
+  const rules = hiddenSelectors(cssTexts);
+  const drop = new Set();
+  const mark = (el) => { if (!under(el, drop)) drop.add(el); };
+  let all = Array.from(root.getElementsByTagName("*"));
+  for (const el of all) {
+    if (el.nodeName === "A" && (el.getAttribute("href") || "").startsWith("#") && SKIP_LINK.test(el.textContent || "")) mark(el);
+  }
+  const mains = all.filter((el) => el.nodeName === "MAIN" || el.nodeName === "ARTICLE" || (el.getAttribute("role") || "").toLowerCase() === "main");
+  if (mains.some((el) => (el.textContent || "").trim().split(/\s+/).filter(Boolean).length >= 20)) {
+    const content = new Set(mains);
+    const around = new Set();
+    for (const m of mains) for (let n = m.parentNode; n; n = n.parentNode) around.add(n);
+    for (const el of all) {
+      if (around.has(el) || under(el, content)) continue; // the content, inside it, or around it
+      const role = (el.getAttribute("role") || "").toLowerCase();
+      const tokens = (el.getAttribute("class") || "").split(/\s+/).filter(Boolean);
+      if (el.getAttribute("id")) tokens.push(el.getAttribute("id"));
+      if (el.nodeName === "NAV" || el.nodeName === "HEADER" || role === "navigation" || role === "banner" || tokens.some((t) => CLUTTER.test(t))) mark(el);
+    }
+  }
+  const total = textLen(root);
+  let removed = 0;
+  for (const el of drop) removed += textLen(el);
+  if (!(total && total - removed < 0.25 * total)) { // else most of the page would go: keep it
+    for (const el of drop) el.parentNode?.removeChild(el);
+    all = Array.from(root.getElementsByTagName("*"));
+  }
+  const hidden = new Set();
+  for (const el of all) if (isHidden(el, rules) && !under(el, hidden)) hidden.add(el);
+  for (const el of hidden) markHidden(el);
+  return root;
+}
+
+const pageStyles = (doc) => Array.from(doc.getElementsByTagName("style")).map((s) => s.textContent || "");
+
 /** Converts a whole document, keeping only the main article content when Readability finds one. */
 export function documentToMarkdown(doc) {
   const rawChars = doc.documentElement?.outerHTML.length ?? 0;
@@ -264,7 +479,7 @@ export function documentToMarkdown(doc) {
   }
   const markdown = article?.content
     ? htmlToMarkdown(article.content)
-    : htmlToMarkdown(doc.body ? doc.body.cloneNode(true) : "");
+    : htmlToMarkdown(doc.body ? prunePage(doc.body.cloneNode(true), pageStyles(doc)) : "");
   return {
     title: (article?.title || doc.title || "").trim(),
     markdown,
@@ -295,7 +510,11 @@ export function htmlStringToMarkdown(html, baseUrl, { readability = true } = {})
     base.href = baseUrl;
     doc.head.prepend(base);
   }
-  if (!readability) return { title: doc.title || "", markdown: htmlToMarkdown(doc.body), rawChars: html.length };
+  if (!readability) {
+    // a whole file: skip links and the page's navigation/banners go; hidden text stays, marked
+    const body = doc.body ? prunePage(doc.body, pageStyles(doc)) : doc.body;
+    return { title: doc.title || "", markdown: htmlToMarkdown(body), rawChars: html.length };
+  }
   const r = documentToMarkdown(doc);
   return { ...r, source: baseUrl || r.source, rawChars: html.length };
 }

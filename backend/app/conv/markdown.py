@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 LS = "\ue000"  # "escape the next character" (line-start constructs found while walking a DOM)
 
@@ -53,9 +54,10 @@ def escape_inline(text: str) -> str:
         elif c == "]":
             out.append("\\]" if nxt == "(" else "]")
         elif c == "<":
-            out.append("\\<" if nxt is not None and re.match(r"[A-Za-z/!?]", nxt) else "<")
+            # at the end of a text node the next character is unknown (HTML split across nodes)
+            out.append("\\<" if nxt is None or re.match(r"[A-Za-z/!?]", nxt) else "<")
         elif c == "&":
-            out.append("\\&" if _ENTITY.match(text, i, min(n, i + 40)) else "&")
+            out.append("\\&" if nxt is None or _ENTITY.match(text, i, min(n, i + 40)) else "&")
         else:
             out.append(c)
         i += 1
@@ -118,15 +120,58 @@ def placeholder(kind: str, label: str | None) -> str:
 
 # ------------------------------------------------------------------ tables
 
-HSPAN = object()  # grid position covered by a horizontally merged cell
+# ------------------------------------------------------------------ list numbers
+# A list item's real number travels as "MDXNUM" + hex(label) + "X" (see markdown.js numToken).
+
+NUM_TOKEN = re.compile(r"MDXNUM((?:[0-9a-f]{2})*)X")
+
+
+def num_token(label: str) -> str:
+    return "MDXNUM" + label.encode("utf-8").hex() + "X"
+
+
+def decode_num_token(hexs: str) -> str:
+    return bytes.fromhex(hexs).decode("utf-8", "replace")
+
+
+def is_list_marker(label: str) -> bool:
+    return bool(re.fullmatch(r"\d{1,9}[.)]", label))
+
+
+HSPAN = object()  # grid position covered by a merged cell (its text is written once, top-left)
 
 
 def cell_text(md: str | None) -> str:
     """Turns a cell's Markdown into one line: line breaks become <br>, pipes are escaped."""
     s = (md or "").replace("\u00a0", " ").strip()
     s = re.sub(r"(?:(?<!\\)\\|[ \t]{2,})?[ \t]*\n\s*", "<br>", s)
-    s = re.sub(r"(?<!\\)\|", r"\\|", s)
+    # a pipe is already escaped only after an odd number of backslashes: "\\|" is an escaped
+    # backslash followed by a bare pipe, which would split the cell
+    s = re.sub(r"(?<!\\)((?:\\\\)*)\|", r"\1\\|", s)
+    # a lone backslash at the end would escape the pipe that closes the cell
+    s = re.sub(r"(?<!\\)((?:\\\\)*)\\$", r"\1\\\\", s)
     return re.sub(r"[ \t]{2,}", " ", s)
+
+
+def strip_strong(s: str) -> str:
+    """Heading text: bold markers are dropped anywhere in it (see stripStrong in markdown.js)."""
+    if "`" in s:
+        return unwrap_strong(s)
+    return re.sub(r"\s+", " ", re.sub(r"(?<!\\)\*\*", "", s)).strip()
+
+
+def unbold_cell(s: str) -> str:
+    """Bold covering a whole cell (or each whole <br> line) is dropped; see unboldCell (markdown.js)."""
+    if "**" not in s or "`" in s:
+        return s
+
+    def fix(part: str) -> str:
+        outside = re.sub(r"(?<!\\)\*\*[\s\S]*?(?<!\\)\*\*", "", part)
+        if all(ch.isspace() or unicodedata.category(ch).startswith("P") for ch in outside):
+            return re.sub(r"(?<!\\)\*\*", "", part)
+        return part
+
+    return "<br>".join(fix(p) for p in s.split("<br>"))
 
 
 def unwrap_strong(s: str) -> str:
@@ -141,30 +186,25 @@ def render_table(grid: list[list], header_rows: int = 1) -> str:
     if not width:
         return ""
 
-    def resolve(row: list, in_header: bool) -> list[str]:
-        out: list[str] = []
-        for i in range(width):
-            v = row[i] if i < len(row) else None
-            if v is HSPAN:
-                out.append(out[i - 1] if in_header and i > 0 else "")
-            else:
-                out.append((v or "").strip())
-        return out
+    def resolve(row: list) -> list[str]:
+        cells = [row[i] if i < len(row) else None for i in range(width)]
+        return ["" if v is HSPAN else unbold_cell((v or "").strip()) for v in cells]
 
-    head = [r for r in (resolve(r, True) for r in grid[:header_rows]) if any(r)]
-    body = [r for r in (resolve(r, False) for r in grid[header_rows:]) if any(r)]
+    spanned = {i for row in grid for i, v in enumerate(row) if v is HSPAN}  # keeps column count
+    head = [r for r in (resolve(r) for r in grid[:header_rows]) if any(r)]
+    body = [r for r in (resolve(r) for r in grid[header_rows:]) if any(r)]
     if not head:
         if not body:
             return ""
         head = [body.pop(0)]
-    keep = [i for i in range(width) if any(r[i] for r in head) or any(r[i] for r in body)]
+    keep = [i for i in range(width) if i in spanned or any(r[i] for r in head) or any(r[i] for r in body)]
     head = [[r[i] for i in keep] for r in head]
     body = [[r[i] for i in keep] for r in body]
     header = []
     for j in range(len(keep)):
         parts: list[str] = []
         for r in head:
-            v = unwrap_strong(r[j])
+            v = r[j]  # bold already dropped by unbold_cell
             if v and (not parts or parts[-1] != v):
                 parts.append(v)
         header.append(" / ".join(parts))
@@ -260,6 +300,40 @@ def _outside_code(md: str, fn) -> str:
     return "\n".join(out)
 
 
+_ATX = re.compile(r"^( {0,3})(#{1,6})(?=[ \t]|$)")
+
+
+def normalize_heading_levels(md: str) -> str:
+    """Levels in use are renumbered 1, 2, 3... and no heading sits more than one level below
+    the one before it (see normalizeHeadingLevels in cleanup.js). Fenced code is untouched."""
+    used: set[int] = set()
+
+    def collect(s: str) -> str:
+        for line in s.split("\n"):
+            m = _ATX.match(line)
+            if m:
+                used.add(len(m.group(2)))
+        return s
+
+    _outside_code(md, collect)
+    rank = {lvl: i + 1 for i, lvl in enumerate(sorted(used))}
+    prev = 0
+
+    def fix(s: str) -> str:
+        nonlocal prev
+        out = []
+        for line in s.split("\n"):
+            m = _ATX.match(line)
+            if m:
+                level = min(rank[len(m.group(2))], prev + 1)
+                prev = level
+                line = m.group(1) + "#" * level + line[m.end():]
+            out.append(line)
+        return "\n".join(out)
+
+    return _outside_code(md, fix)
+
+
 def clean_markdown(text: str, strip_images: bool = False, strip_links: bool = False) -> str:
     t = (text or "").replace("\r\n", "\n").replace("\r", "\n")
 
@@ -271,4 +345,4 @@ def clean_markdown(text: str, strip_images: bool = False, strip_links: bool = Fa
             s = _LINK.sub(r"\1", s)
         return s
 
-    return tidy_markdown(_outside_code(t, fix))
+    return tidy_markdown(normalize_heading_levels(_outside_code(t, fix)))

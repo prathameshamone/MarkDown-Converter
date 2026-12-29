@@ -66,7 +66,7 @@ test("renderTable: merged header rows become one header; spans repeat in headers
     [["Sensor", "Temp", HSPAN], ["Sensor", "Min", "Max"], ["S-1", "wide", HSPAN]],
     { headerRows: 2 },
   );
-  assert.equal(md, "|Sensor|Temp / Min|Temp / Max|\n|---|---|---|\n|S-1|wide||");
+  assert.equal(md, "|Sensor|Temp / Min|Max|\n|---|---|---|\n|S-1|wide||");
 });
 
 test("renderTable: a table without header uses its first row; bold header cells are unwrapped", () => {
@@ -109,4 +109,65 @@ test("cleanMarkdown never keeps base64 and can strip images/links", () => {
   assert.equal(cleanMarkdown("![Logo](data:image/png;base64,AAAA)"), "[Image not converted]\n");
   assert.equal(cleanMarkdown("![Map](https://x/y.png) [docs](https://d)", { stripImages: true, stripLinks: true }), "[Image: Map] docs\n");
   assert.equal(cleanMarkdown("```\n![x](data:a,b)\n```"), "```\n![x](data:a,b)\n```\n");
+});
+
+// ---- heading levels and merged cells
+
+import { normalizeHeadingLevels } from "../src/lib/cleanup.js";
+import { stripStrong } from "../src/lib/markdown.js";
+
+test("heading levels in use are renumbered 1, 2, 3 so none are skipped", () => {
+  assert.equal(normalizeHeadingLevels("## A\n\n#### B\n\n## C\n\n#### D"), "# A\n\n## B\n\n# C\n\n## D");
+});
+
+test("a heading never sits more than one level below the previous one", () => {
+  assert.equal(normalizeHeadingLevels("# A\n\n### B\n\n## C\n\n### D"), "# A\n\n## B\n\n## C\n\n### D");
+});
+
+test("heading normalisation leaves code and escaped hashes alone", () => {
+  const src = "## A\n\n```\n## not a heading\n```\n\n\\## not a heading either\n\n    ### indented code";
+  assert.equal(normalizeHeadingLevels(src), "# A\n\n```\n## not a heading\n```\n\n\\## not a heading either\n\n    ### indented code");
+});
+
+test("bold markers inside a heading are dropped, text kept", () => {
+  assert.equal(stripStrong("3.3 **Staffing**"), "3.3 Staffing");
+  assert.equal(stripStrong("**All** of **it**"), "All of it");
+  assert.equal(stripStrong("Use `a**b` here"), "Use `a**b` here");
+  assert.equal(stripStrong("5 \\*\\* 2"), "5 \\*\\* 2");
+});
+
+test("merged cells: text written once, covered cells empty, column count unchanged", () => {
+  const grid = [["H1", "H2", "H3"], ["Big", HSPAN, "x"], [HSPAN, HSPAN, "y"]];
+  assert.equal(renderTable(grid), "|H1|H2|H3|\n|---|---|---|\n|Big||x|\n|||y|");
+  // a column covered only by a merge is kept, so every row keeps its width
+  assert.equal(renderTable([["Group", HSPAN, "C"], ["a", HSPAN, "c"]]), "|Group||C|\n|---|---|---|\n|a||c|");
+});
+
+test("bold covering a whole cell is dropped, emphasis inside a sentence kept", () => {
+  const grid = [["**Item**", "**Value**"], ["**Voltage**", "Uses the **fast** range"], ["**Name**:", "**a**<br>**b**"], ["`**x**`", "**A** and **B**"]];
+  assert.equal(
+    renderTable(grid),
+    "|Item|Value|\n|---|---|\n|Voltage|Uses the **fast** range|\n|Name:|a<br>b|\n|`**x**`|**A** and **B**|",
+  );
+});
+
+test("a '<' or '&' ending a text node is escaped (the next node may complete HTML)", () => {
+  assert.equal(escapeInline("<"), "\\<");
+  assert.equal(escapeInline("a < b"), "a < b");
+  assert.equal(escapeInline("&"), "\\&");
+  assert.equal(escapeInline("R&D"), "R&D");
+});
+
+// Mirrors test_pipe_after_a_backslash_is_still_escaped in backend/tests/test_markdown.py.
+const cellBreaks = (row) => (row.match(/(?<!\\)(?:\\\\)*\|/g) || []).length;
+
+test("a pipe after a backslash is still escaped, and a trailing backslash cannot escape the cell's pipe", () => {
+  assert.equal(cellText(escapeInline("must become \\|")), "must become \\\\\\|");
+  assert.equal(cellText("a\\\\|b"), "a\\\\\\|b");
+  assert.equal(cellText("a\\\\\\|b"), "a\\\\\\|b"); // already escaped: unchanged
+  assert.equal(cellText("A\\|B"), "A\\|B");
+  for (const text of ["must become \\|", "Escape | as \\|, then", "a \\\\| b", "end \\"]) {
+    const row = renderTable([["H", "Next"], [cellText(escapeInline(text)), "x"]]).split("\n")[2];
+    assert.equal(cellBreaks(row), 3, row); // |cell|x|
+  }
 });
