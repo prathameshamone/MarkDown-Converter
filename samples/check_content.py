@@ -7,6 +7,8 @@ BeautifulSoup, pdfplumber), never with the converters under test. Reports:
   missing  - words in the source that do not appear in the output (multiset difference)
   numbers  - numbers in the source that do not appear verbatim in the output
   order    - share of source words found in the same order in the output (difflib)
+  cells    - source table cells whose text is not found in any output table cell
+  images   - source pictures/charts vs. images, placeholders and charts in the output
 Placeholders ("[Image: ...]") and table syntax may add words; that is reported separately.
 """
 
@@ -30,7 +32,8 @@ def _docx_text(path: Path) -> str:
     parts = []
     for block in d.element.body.iterchildren():
         if block.tag == qn("w:p"):
-            parts.append("".join(t.text or "" for t in block.iter(qn("w:t"))))
+            # a tab or line break separates words, as Word displays it
+            parts.append("".join((t.text or "") if t.tag == qn("w:t") else " " for t in block.iter(qn("w:t"), qn("w:tab"), qn("w:br"))))
         elif block.tag == qn("w:tbl"):
             seen = set()
             for tc in block.iter(qn("w:tc")):
@@ -41,19 +44,40 @@ def _docx_text(path: Path) -> str:
     return "\n".join(parts)
 
 
+_PNS = {
+    "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+    "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
+    "mc": "http://schemas.openxmlformats.org/markup-compatibility/2006",
+    "c": "http://schemas.openxmlformats.org/drawingml/2006/chart",
+    "dgm": "http://schemas.openxmlformats.org/drawingml/2006/diagram",
+    "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+}
+
+
+def _pptx_paragraphs(root) -> list[str]:
+    """Every a:p in the XML, groups and mc:AlternateContent included (its Fallback is a copy)."""
+    out = []
+    for p in root.iter(f"{{{_PNS['a']}}}p"):
+        if any(a.tag == f"{{{_PNS['mc']}}}Fallback" for a in p.iterancestors()):
+            continue
+        out.append("".join(t.text or "" for t in p.iter(f"{{{_PNS['a']}}}t")))
+    return out
+
+
 def _pptx_text(path: Path) -> str:
+    from lxml import etree
     from pptx import Presentation
 
     parts = []
     for slide in Presentation(str(path)).slides:
+        root = slide._element
+        parts += _pptx_paragraphs(root)
+        for frame in root.iter(f"{{{_PNS['p']}}}graphicFrame"):
+            rel = frame.find(".//dgm:relIds", _PNS)
+            if rel is not None:  # SmartArt: the text lives in its data part
+                part = slide.part.related_part(rel.get(f"{{{_PNS['r']}}}dm"))
+                parts += _pptx_paragraphs(etree.fromstring(part.blob))
         for shape in slide.shapes:
-            if shape.has_text_frame:
-                parts.append(shape.text_frame.text)
-            if getattr(shape, "has_table", False) and shape.has_table:
-                for row in shape.table.rows:
-                    for cell in row.cells:
-                        if not cell.is_spanned:
-                            parts.append(cell.text)
             if getattr(shape, "has_chart", False) and shape.has_chart:
                 ch = shape.chart
                 if ch.has_title:
@@ -98,6 +122,62 @@ def _pdf_text(path: Path) -> str:
         return "\n".join(" ".join(w["text"] for w in p.extract_words(use_text_flow=True, x_tolerance_ratio=0.15)) for p in pdf.pages)
 
 
+def _docx_parts(path: Path) -> tuple[list[str], int]:
+    import docx
+    from docx.oxml.ns import qn
+
+    body = docx.Document(str(path)).element.body
+    cells = []
+    for tc in body.iter(qn("w:tc")):
+        cells.append(" ".join("".join(t.text or "" for t in p.iter(qn("w:t"))) for p in tc.iter(qn("w:p"))))
+    a = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    drawings = sum(1 for d in body.iter(qn("w:drawing")) if next(d.iter(a + "graphicData"), None) is not None)
+    vml = sum(1 for _ in body.iter("{urn:schemas-microsoft-com:vml}imagedata"))
+    return cells, drawings + vml
+
+
+def _pptx_parts(path: Path) -> tuple[list[str], int]:
+    from pptx import Presentation
+
+    cells, images = [], 0
+    for slide in Presentation(str(path)).slides:
+        root = slide._element
+        for tc in root.iter(f"{{{_PNS['a']}}}tc"):
+            if tc.get("hMerge") != "1" and tc.get("vMerge") != "1":
+                cells.append(" ".join(t.text or "" for t in tc.iter(f"{{{_PNS['a']}}}t")))
+        for el in root.iter(f"{{{_PNS['p']}}}pic", f"{{{_PNS['c']}}}chart"):
+            if not any(a.tag == f"{{{_PNS['mc']}}}Fallback" for a in el.iterancestors()):
+                images += 1
+    return cells, images
+
+
+def _html_parts(path: Path) -> tuple[list[str], int]:
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(path.read_text(encoding="utf-8"), "html.parser")
+    cells = [td.get_text(" ") for td in soup.find_all(["td", "th"]) if td.find(["td", "th"]) is None]
+    return cells, len(soup.find_all("img"))
+
+
+PARTS = {".docx": _docx_parts, ".pptx": _pptx_parts, ".html": _html_parts, ".htm": _html_parts}
+
+
+def _norm_words(text: str) -> str:
+    return " ".join(w.lower() for w in WORD.findall(re.sub(r"\\(.)", r"\1", text.replace("<br>", " "))))
+
+
+def check_parts(source: Path, markdown: str) -> dict:
+    """Table cells and images: what a word count cannot see."""
+    reader = PARTS.get(source.suffix.lower())
+    if not reader:
+        return {}
+    cells, images = reader(source)
+    out_cells = [_norm_words(c) for line in markdown.split("\n") if line.startswith("|") for c in re.split(r"(?<!\\)\|", line)]
+    missing = [c for c in cells if _norm_words(c) and not any(_norm_words(c) in oc for oc in out_cells)]
+    shown = len(re.findall(r"!\[|\[Image(?::| not converted)|\[\d+ images not converted\]|\[Chart|\*\*Chart|\[Diagram", markdown))
+    return {"cells": len([c for c in cells if _norm_words(c)]), "cells_missing": missing, "images_src": images, "images_out": shown}
+
+
 READERS = {".docx": _docx_text, ".pptx": _pptx_text, ".xlsx": _xlsx_text, ".html": _html_text, ".htm": _html_text, ".pdf": _pdf_text}
 
 
@@ -105,8 +185,11 @@ def source_text(path: Path) -> str:
     return READERS[path.suffix.lower()](path)
 
 
+_MARKUP_TAG = re.compile(r"(?<!\\)</?(?:sup|sub)>")  # formatting markup, not content
+
+
 def _md_words(md: str) -> list[str]:
-    md = re.sub(r"<br>", " ", md)
+    md = _MARKUP_TAG.sub("", re.sub(r"<br>", " ", md))
     md = re.sub(r"\\(.)", r"\1", md)  # escapes are not content
     return WORD.findall(md)
 
@@ -116,7 +199,7 @@ def compare(source: Path, markdown: str) -> dict:
     sw, ow = WORD.findall(src), _md_words(markdown)
     missing = collections.Counter(w.lower() for w in sw) - collections.Counter(w.lower() for w in ow)
     extra = collections.Counter(w.lower() for w in ow) - collections.Counter(w.lower() for w in sw)
-    unescaped = re.sub(r"\\(.)", r"\1", markdown.replace("<br>", " "))
+    unescaped = re.sub(r"\\(.)", r"\1", _MARKUP_TAG.sub("", markdown.replace("<br>", " ")))
     numbers = [n for n in NUMBER.findall(src) if n not in unescaped]
     sm = difflib.SequenceMatcher(a=[w.lower() for w in sw], b=[w.lower() for w in ow], autojunk=False)
     in_order = sum(b.size for b in sm.get_matching_blocks())
@@ -135,11 +218,18 @@ def main(argv: list[str]) -> int:
         return 2
     bad = 0
     for src, out in zip(argv[::2], argv[1::2]):
-        r = compare(Path(src), Path(out).read_text(encoding="utf-8"))
-        ok = not r["missing"] and not r["numbers_changed"]
+        md = Path(out).read_text(encoding="utf-8")
+        r = compare(Path(src), md)
+        parts = check_parts(Path(src), md)
+        ok = not r["missing"] and not r["numbers_changed"] and not parts.get("cells_missing")
+        ok = ok and parts.get("images_out", 0) >= parts.get("images_src", 0)
         bad += not ok
+        extra = ""
+        if parts:
+            extra = (f" cells={parts['cells']} cells_missing={parts['cells_missing'] or '-'}"
+                     f" images={parts['images_src']}->{parts['images_out']}")
         print(f"{'OK ' if ok else 'BAD'} {Path(src).name:16} words={r['source_words']:<4} in-order={r['order']:.0%} "
-              f"missing={r['missing'] or '-'} numbers_changed={r['numbers_changed'] or '-'} added={r['extra'] or '-'}")
+              f"missing={r['missing'] or '-'} numbers_changed={r['numbers_changed'] or '-'}{extra} added={r['extra'] or '-'}")
     return 1 if bad else 0
 
 

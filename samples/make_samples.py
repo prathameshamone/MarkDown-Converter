@@ -78,6 +78,195 @@ def make_pptx(path: Path) -> bytes:
         return z.read(name)
 
 
+# --------------------------------------------------------------------------- PPTX layouts
+_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+
+def _runs(tf, paras):
+    """paras: [(runs, props)]; runs: [(text, {b, i, sz, font, strike, sup, sub, link})];
+    props: {lvl, bullet: "char" | "<autonum scheme>" | None}."""
+    from lxml import etree
+    from pptx.util import Pt
+
+    for k, (runs, props) in enumerate(paras):
+        p = tf.paragraphs[0] if k == 0 else tf.add_paragraph()
+        p.level = props.get("lvl", 0)
+        b = props.get("bullet")
+        if b:
+            ppr = p._p.get_or_add_pPr()
+            if b == "char":
+                etree.SubElement(ppr, f"{{{_A}}}buChar", char="•")
+            else:
+                etree.SubElement(ppr, f"{{{_A}}}buAutoNum", type=b)
+        for text, f in runs:
+            r = p.add_run()
+            r.text = text
+            if f.get("b"):
+                r.font.bold = True
+            if f.get("i"):
+                r.font.italic = True
+            if f.get("sz"):
+                r.font.size = Pt(f["sz"])
+            if f.get("font"):
+                r.font.name = f["font"]
+            rpr = r._r.get_or_add_rPr()
+            if f.get("strike"):
+                rpr.set("strike", "sngStrike")
+            if f.get("sup"):
+                rpr.set("baseline", "30000")
+            if f.get("sub"):
+                rpr.set("baseline", "-25000")
+            if f.get("link"):
+                r.hyperlink.address = f["link"]
+
+
+def _box(shapes, x, y, w, h, paras, shape=None):
+    from pptx.enum.shapes import MSO_SHAPE
+    from pptx.util import Inches
+
+    if shape:
+        sh = shapes.add_shape(MSO_SHAPE.OVAL, Inches(x), Inches(y), Inches(w), Inches(h))
+    else:
+        sh = shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
+    tf = sh.text_frame
+    tf.word_wrap = True
+    _runs(tf, [(([(t, f)] if isinstance(t, str) else t), props) for t, f, props in paras])
+    return sh
+
+
+def _line(text, **f):
+    return (text, f, {})
+
+
+def make_slides_pptx(path: Path):
+    """Layouts markitdown reads out of order or drops: columns with their own headings, a title
+    in a plain text box, number/marker boxes beside text, auto-numbered and nested lists, inline
+    formatting, a code block, text needing escapes, a group with mc:AlternateContent, SmartArt,
+    a key/value grid of text boxes, inherited placeholder bullets and small source credits."""
+    import copy
+
+    from lxml import etree
+    from pptx import Presentation
+    from pptx.opc.packuri import PackURI
+    from pptx.opc.package import Part
+    from pptx.util import Inches
+
+    prs = Presentation()
+    blank, title_only, content = prs.slide_layouts[6], prs.slide_layouts[5], prs.slide_layouts[1]
+
+    # 1: title in a plain text box, two columns each with a heading and a list, small credit
+    s = prs.slides.add_slide(blank)
+    sh = s.shapes
+    _box(sh, 0.5, 0.3, 9, 0.8, [_line("Pros and Cons of Remote Work", sz=36)])
+    _box(sh, 0.5, 1.4, 4, 0.5, [_line("Pros", b=True, sz=20)])
+    _box(sh, 5.0, 1.4, 4, 0.5, [_line("Cons", b=True, sz=20)])
+    _box(sh, 0.5, 2.0, 4, 2.5, [
+        ("No commute", {"sz": 16}, {"bullet": "char"}),
+        ("Flexible hours", {"sz": 16}, {"bullet": "char"}),
+        ("Core hours still apply", {"sz": 14}, {"bullet": "char", "lvl": 1}),
+    ])
+    _box(sh, 5.0, 2.0, 4, 2.5, [
+        ("Isolation", {"sz": 16}, {"bullet": "char"}),
+        ("Blurred boundaries", {"sz": 16}, {"bullet": "char"}),
+    ])
+    _box(sh, 0.5, 6.9, 6, 0.3, [_line("Source: Remote Work Survey 2025, n = 1,200", sz=8)])
+
+    # 2: number circles beside text boxes, a picture, auto-numbering across a nested bullet
+    s = prs.slides.add_slide(title_only)
+    s.shapes.title.text = "Setup Steps"
+    for k, text in enumerate(["Install the CLI", "Run init in the project folder", "Configure the API key"]):
+        _box(s.shapes, 0.5, 1.5 + k * 0.9, 0.5, 0.5, [_line(str(k + 1), sz=14)], shape="oval")
+        _box(s.shapes, 1.2, 1.45 + k * 0.9, 4.5, 0.6, [_line(text, sz=16)])
+    pic = s.shapes.add_picture(io.BytesIO(png_bytes()), Inches(6.5), Inches(1.5))
+    pic._element.nvPicPr.cNvPr.set("descr", "Architecture diagram")
+    _box(s.shapes, 0.5, 4.6, 8, 2.2, [
+        ("Check the version", {"sz": 14}, {"bullet": "arabicPeriod"}),
+        ("Open settings", {"sz": 14}, {"bullet": "arabicPeriod"}),
+        ("Advanced tab", {"sz": 12}, {"bullet": "char", "lvl": 1}),
+        ("Save", {"sz": 14}, {"bullet": "arabicPeriod"}),
+        ("Option one", {"sz": 14}, {"bullet": "alphaLcParenR", "lvl": 1}),
+        ("Option two", {"sz": 14}, {"bullet": "alphaLcParenR", "lvl": 1}),
+    ])
+
+    # 3: inline formatting, links, inline code, a code block, text that needs escapes
+    s = prs.slides.add_slide(title_only)
+    s.shapes.title.text = "Formatting"
+    _box(s.shapes, 0.5, 1.4, 9, 3.2, [
+        ([("Use ", {}), ("bold", {"b": True}), (" and ", {}), ("italic", {"i": True}), (" and ", {}),
+          ("old", {"strike": True}), (" text; E = mc", {}), ("2", {"sup": True}), (" and H", {}),
+          ("2", {"sub": True}), ("O.", {})], {}, {}),
+        ([("See ", {}), ("the docs", {"link": "https://example.com/a_(b)"}), (" and run ", {}),
+          ("npm test", {"font": "Consolas"}), (".", {})], {}, {}),
+        ([("*not emphasis* and 5 * 3 and file_name_v2", {})], {}, {}),
+        ([("# not a heading", {})], {}, {}),
+        ([("1. not a list", {})], {}, {}),
+        ([("<b>not html</b> & &amp;", {})], {}, {}),
+    ])
+    _box(s.shapes, 0.5, 4.8, 9, 2, [
+        _line(x, font="Consolas", sz=12) for x in ["def add(a, b):", "    return a + b", "", "print(add(1, 2))"]
+    ])
+
+    # 4: a group holding mc:AlternateContent, SmartArt, a key/value grid of text boxes
+    s = prs.slides.add_slide(title_only)
+    s.shapes.title.text = "Hidden Places"
+    grp = s.shapes.add_group_shape()
+    alt = _box(grp.shapes, 0.5, 1.4, 4, 0.5, [_line("Inside alternate content", sz=14)])
+    _box(grp.shapes, 0.5, 2.0, 4, 0.5, [_line("Grouped caption", sz=10)])
+    ac = etree.Element(f"{{{_MC}}}AlternateContent", nsmap={"mc": _MC})
+    choice = etree.SubElement(ac, f"{{{_MC}}}Choice", Requires="a14")
+    fallback = etree.SubElement(ac, f"{{{_MC}}}Fallback")
+    el = alt._element
+    el.addprevious(ac)
+    choice.append(el)
+    fb = copy.deepcopy(el)
+    for t in fb.iter(f"{{{_A}}}t"):
+        t.text = "Inside alternate content"
+    fallback.append(fb)
+
+    pts = [("0", "doc", ""), ("1", "node", "Plan"), ("2", "node", "Design"), ("3", "node", "Build"),
+           ("4", "node", "Ship"), ("9", "pres", "")]
+    cxns = [("0", "1", 0), ("1", "2", 0), ("1", "3", 1), ("0", "4", 1)]
+    D = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+    xml = f'<dgm:dataModel xmlns:dgm="{D}" xmlns:a="{_A}"><dgm:ptLst>'
+    for mid, typ, text in pts:
+        body = f"<a:r><a:t>{text}</a:t></a:r>" if text else ""
+        tattr = "" if typ == "node" else f' type="{typ}"'
+        xml += f'<dgm:pt modelId="{mid}"{tattr}><dgm:t><a:bodyPr/><a:p>{body}</a:p></dgm:t></dgm:pt>'
+    xml += "</dgm:ptLst><dgm:cxnLst>"
+    for k, (src, dst, o) in enumerate(cxns):
+        xml += f'<dgm:cxn modelId="c{k}" srcId="{src}" destId="{dst}" srcOrd="{o}"/>'
+    xml += "</dgm:cxnLst></dgm:dataModel>"
+    part = Part(PackURI("/ppt/diagrams/data1.xml"),
+                "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml",
+                s.part.package, xml.encode())
+    rid = s.part.relate_to(part, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData")
+    frame = etree.fromstring(
+        f'<p:graphicFrame xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="{_A}"'
+        f' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:dgm="{D}">'
+        '<p:nvGraphicFramePr><p:cNvPr id="90" name="Diagram 1"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>'
+        f'<p:xfrm><a:off x="{Inches(5.5)}" y="{Inches(1.4)}"/><a:ext cx="{Inches(4)}" cy="{Inches(2)}"/></p:xfrm>'
+        f'<a:graphic><a:graphicData uri="{D}"><dgm:relIds r:dm="{rid}" r:lo="" r:qs="" r:cs=""/></a:graphicData></a:graphic>'
+        "</p:graphicFrame>"
+    )
+    s.shapes._spTree.append(frame)
+    for k, (key, val) in enumerate([("Name", "Alice"), ("Role", "Engineer"), ("Team", "Search")]):
+        _box(s.shapes, 0.5, 4.2 + k * 0.6, 2, 0.4, [_line(key, sz=14)])
+        _box(s.shapes, 2.7, 4.2 + k * 0.6, 3, 0.4, [_line(val, sz=14)])
+
+    # 5: a content placeholder whose bullets come from the master, notes with a list
+    s = prs.slides.add_slide(content)
+    s.shapes.title.text = "Agenda"
+    tf = s.placeholders[1].text_frame
+    tf.text = "Welcome"
+    for text, lvl in [("Introductions", 1), ("Roadmap", 0)]:
+        p = tf.add_paragraph()
+        p.text = text
+        p.level = lvl
+    s.notes_slide.notes_text_frame.text = "Keep it short."
+    prs.save(path)
+
+
 # --------------------------------------------------------------------------- DOCX
 def _set_alt(run, alt: str | None):
     doc_pr = run._r.xpath(".//wp:docPr")[0]
@@ -332,19 +521,170 @@ def make_report_html(path: Path):
     path.write_text(REPORT_HTML, encoding="utf-8")
 
 
+def make_headings_docx(path: Path):
+    """Headings that look the same but are built differently: one Word heading style, the rest
+    direct formatting; a tab after the number; text split across runs; a plain-weight number;
+    a long numbered heading; a slightly different font size; plus bold labels that must stay text."""
+    from docx import Document
+    from docx.oxml import OxmlElement
+    from docx.shared import Pt
+
+    doc = Document()
+    doc.styles["Normal"].font.size = Pt(11)
+    body = "This paragraph is ordinary body text, long enough to read like a real paragraph of prose."
+
+    def head(parts, size=14, plain_first=False):
+        p = doc.add_paragraph()
+        for k, t in enumerate(parts):
+            r = p.add_run()
+            if t == "\t":
+                r._r.append(OxmlElement("w:tab"))
+            else:
+                r.text = t
+            r.bold = not (plain_first and k == 0)
+            r.font.size = Pt(size)
+        doc.add_paragraph(body)
+
+    doc.add_paragraph("Overview", style="Heading 1")  # the only styled heading
+    doc.add_paragraph(body)
+    head(["1 Scope"])
+    head(["2", "\t", "Methods"])  # tab after the number
+    head(["3 Results"])
+    head(["3.1 Regional results of the customer satisfaction survey for the northern sales region"], 12)  # 14 words
+    head(["3.", "2 Co", "sts"], 12)  # split across runs
+    head(["3.3 ", "Staffing"], 12, plain_first=True)  # number in plain weight
+    head(["3.4 Risks"], 13)  # slightly different size, same numbering depth
+    head(["4 Discussion"])
+    head(["Appendix"])  # unnumbered sibling of the numbered sections
+    r = doc.add_paragraph().add_run("Total")  # bold label line
+    r.bold = True
+    doc.add_paragraph("Twelve sites in all.")
+    p = doc.add_paragraph()
+    p.add_run("Note:").bold = True
+    p.add_run(" labels inside a sentence stay inline.")
+    t = doc.add_table(rows=2, cols=2)
+    t.cell(0, 0).paragraphs[0].add_run("Owner").bold = True
+    t.cell(0, 1).text = "Team"
+    t.cell(1, 0).text = "Ana"
+    t.cell(1, 1).text = "Ops"
+    doc.add_paragraph("End of report.")
+    doc.save(path)
+
+
+def make_manual_docx(path: Path):
+    """A lab-manual layout: a series of "Experiment No. N" chapters whose formatting drifts;
+    sections numbered by Word's list numbering (restarting per chapter) plus typed subsections;
+    repeated "References"; a steps list interrupted by text, with a nested lettered item; and a
+    table with bold header, bold label column and bold inside a sentence."""
+    from docx import Document
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls, qn
+    from docx.shared import Pt
+
+    doc = Document()
+    doc.styles["Normal"].font.size = Pt(11)
+    numbering = doc.part.numbering_part.element
+
+    def lvl(ilvl, fmt, text):
+        return (f'<w:lvl w:ilvl="{ilvl}"><w:start w:val="1"/><w:numFmt w:val="{fmt}"/>'
+                f'<w:lvlText w:val="{text}"/><w:lvlJc w:val="left"/></w:lvl>')
+
+    abstracts = {
+        80: lvl(0, "decimal", "%1.") + lvl(1, "decimal", "%1.%2"),  # section headings
+        81: lvl(0, "decimal", "%1.") + lvl(1, "lowerLetter", "%2)"),  # procedure steps
+    }
+    first_num = numbering.find(qn("w:num"))
+    for aid, body in abstracts.items():
+        el = parse_xml(f'<w:abstractNum {nsdecls("w")} w:abstractNumId="{aid}">{body}</w:abstractNum>')
+        if first_num is not None:
+            first_num.addprevious(el)
+        else:
+            numbering.append(el)
+
+    def new_num(num_id, abstract_id, restart=True):
+        override = '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>' if restart else ""
+        numbering.append(parse_xml(
+            f'<w:num {nsdecls("w")} w:numId="{num_id}"><w:abstractNumId w:val="{abstract_id}"/>{override}</w:num>'))
+
+    def numbered(p, num_id, ilvl=0):
+        p._p.get_or_add_pPr().append(parse_xml(
+            f'<w:numPr {nsdecls("w")}><w:ilvl w:val="{ilvl}"/><w:numId w:val="{num_id}"/></w:numPr>'))
+        return p
+
+    def para(text, bold=False, size=None):
+        p = doc.add_paragraph()
+        r = p.add_run(text)
+        r.bold = bold
+        if size:
+            r.font.size = Pt(size)
+        return p
+
+    body = "This paragraph is ordinary body text that explains the step in a full sentence."
+    doc.add_paragraph("Lab Manual", style="Title")
+    para(body)
+    titles = {1: ("Measuring Resistance", 16), 2: ("Ohm's Law", 16), 3: ("Series Circuits", 14), 4: ("Parallel Circuits", 11)}
+    for k, (title, size) in titles.items():
+        para(f"Experiment No. {k}: {title}", bold=True, size=size)  # formatting drifts per chapter
+        sec = 100 + k
+        new_num(sec, 80)  # section numbering restarts in every chapter
+        numbered(para("Aim", bold=True, size=12), sec)
+        para(body)
+        numbered(para("Theory", bold=True, size=12), sec)
+        para(body)
+        if k == 2:
+            para("2.1 Background", bold=True, size=12)  # typed subsection under a Word-numbered section
+            para(body)
+        numbered(para("Procedure", bold=True, size=12), sec)
+        steps = 200 + k
+        new_num(steps, 81)
+        for t in ["Connect the meter", "Switch on the supply", "Record the reading"]:
+            numbered(para(t), steps)
+        para("Wait until the reading is stable.")  # interrupts the list: numbering continues
+        numbered(para("Repeat three times"), steps)
+        numbered(para("Use the lowest range first"), steps, ilvl=1)
+        numbered(para("Switch off the supply"), steps)
+        para("References", bold=True, size=12)
+        para("Lab handbook, chapter " + str(k) + ".")
+
+    t = doc.add_table(rows=3, cols=3)
+    cells = [["Item", "Value", "Notes"], ["Voltage", "5 V", "Uses the fast range"], ["Current", "2 mA", "Line one\nLine two"]]
+    for r, row in enumerate(cells):
+        for c, v in enumerate(row):
+            cell = t.cell(r, c)
+            lines = v.split("\n")
+            par = cell.paragraphs[0]
+            for n, line in enumerate(lines):
+                if n:
+                    par = cell.add_paragraph()
+                if v == "Uses the fast range":
+                    par.add_run("Uses the ")
+                    par.add_run("fast").bold = True  # emphasis inside a sentence: kept
+                    par.add_run(" range")
+                else:
+                    par.add_run(line).bold = r == 0 or c == 0 or v.startswith("Line")
+    para("End of manual.")
+    doc.save(path)
+
+
 def build_all(outdir: Path) -> dict[str, Path]:
     outdir.mkdir(parents=True, exist_ok=True)
     paths = {
         "pptx": outdir / "deck.pptx",
+        "pptx_slides": outdir / "slides.pptx",
         "docx_styled": outdir / "styled.docx",
         "docx_unstyled": outdir / "unstyled.docx",
+        "docx_headings": outdir / "headings.docx",
+        "docx_manual": outdir / "manual.docx",
         "xlsx": outdir / "workbook.xlsx",
         "html": outdir / "page.html",
         "report_html": outdir / "report.html",
     }
     chart_xml = make_pptx(paths["pptx"])
+    make_slides_pptx(paths["pptx_slides"])
     make_styled_docx(paths["docx_styled"], chart_xml)
     make_unstyled_docx(paths["docx_unstyled"])
+    make_headings_docx(paths["docx_headings"])
+    make_manual_docx(paths["docx_manual"])
     make_xlsx(paths["xlsx"])
     make_html(paths["html"])
     make_report_html(paths["report_html"])

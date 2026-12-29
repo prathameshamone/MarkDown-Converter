@@ -17,6 +17,7 @@ from .html_md import patch_markitdown, prune_page
 from .markdown import HSPAN, NUM_TOKEN, cell_text, decode_num_token, escape_heading, escape_inline, placeholder, render_table
 from .ooxml import apply_tokens, chart_to_markdown, prepare_docx, xlsx_drawings
 from .pdf import pdf_to_markdown
+from .pptx_md import pptx_to_markdown
 
 
 def _ext(stream_info: StreamInfo) -> str:
@@ -176,36 +177,14 @@ class MdxHtmlConverter(HtmlConverter):
 # ------------------------------------------------------------------ PPTX
 
 class MdxPptxConverter(PptxConverter):
-    def _convert_table_to_markdown(self, table: Any, **kwargs: Any) -> str:
-        nrows, ncols = len(table.rows), len(table.columns)
-        grid: list[list] = [[None] * ncols for _ in range(nrows)]
-        for r in range(nrows):
-            for c in range(ncols):
-                cell = table.cell(r, c)
-                if cell.is_merge_origin:  # vertical merges repeat the text, horizontal ones span
-                    text = cell_text(escape_inline(cell.text.replace("\v", "\n")))
-                    for dr in range(cell.span_height):
-                        for dc in range(cell.span_width):
-                            if r + dr < nrows and c + dc < ncols:
-                                grid[r + dr][c + dc] = text if dc == 0 else HSPAN
-                elif not cell.is_spanned:
-                    grid[r][c] = cell_text(escape_inline(cell.text.replace("\v", "\n")))
-        grid = [[x if x is not None else "" for x in row] for row in grid]
-        return render_table(grid) + "\n"
+    """Slides in visual reading order, with titles, lists, formatting and every text kept."""
 
-    def _convert_picture_to_markdown(self, shape: Any, **kwargs: Any) -> str:
-        alt = ""
+    def convert(self, file_stream: BinaryIO, stream_info: StreamInfo, **kwargs: Any) -> DocumentConverterResult:
+        data = file_stream.read()
         try:
-            alt = shape._element._nvXxPr.cNvPr.attrib.get("descr", "") or ""
-        except Exception:
-            pass
-        return "\n" + placeholder("Image", alt) + "\n"
-
-    def _convert_chart_to_markdown(self, chart: Any) -> str:
-        try:
-            return "\n" + chart_to_markdown(etree.tostring(chart._chartSpace)) + "\n"
-        except Exception:
-            return "\n" + placeholder("Chart", "") + "\n"
+            return DocumentConverterResult(markdown=pptx_to_markdown(io.BytesIO(data)))
+        except Exception:  # an unexpected file layout: markitdown's own reading is better than none
+            return super().convert(io.BytesIO(data), stream_info, **kwargs)
 
 
 # ------------------------------------------------------------------ PDF
